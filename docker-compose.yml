@@ -1,0 +1,50 @@
+services:
+  immich2youtube:
+    build: .
+    # Se preferir não compilar no ZimaOS, publique a imagem e troque por:
+    # image: ghcr.io/guimartins/immich-videos-to-youtube:latest
+    container_name: immich2youtube
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Endereço do Immich visto de dentro do container.
+      # Na mesma rede docker: http://immich-server:2283
+      # Em outra stack do ZimaOS: http://<ip-do-zima>:2283
+      IMMICH_URL: ${IMMICH_URL:-http://immich-server:2283}
+      STATE_DIR: /data
+      TZ: ${TZ:-America/Sao_Paulo}
+    volumes:
+      # Guarda o token do YouTube, o banco de estado e os downloads temporários.
+      - /DATA/AppData/immich2youtube:/data
+    # ZimaOS costuma criar os volumes como root; se rodar com outro usuário,
+    # ajuste o dono de /DATA/AppData/immich2youtube antes.
+    # user: "1000:1000"
+    networks:
+      - immich2youtube
+
+networks:
+  immich2youtube:
+    driver: bridge
+    # Para enxergar o Immich pelo nome do container, use a rede dele:
+    # external: true
+    # name: immich_default
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: immich2youtube
+  author: GuiMartins
+  category: Backup
+  description:
+    en_us: Uploads every video from your Immich library to YouTube.
+    pt_br: Envia todos os vídeos da sua biblioteca Immich para o YouTube.
+  developer: GuiMartins
+  icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/immich.png
+  tagline:
+    en_us: Immich videos to YouTube
+    pt_br: Vídeos do Immich no YouTube
+  title:
+    en_us: Immich to YouTube
+    pt_br: Immich para YouTube
