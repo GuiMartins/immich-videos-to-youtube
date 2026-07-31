@@ -26,6 +26,18 @@ CREATE TABLE IF NOT EXISTS quota (
     day    TEXT PRIMARY KEY,
     units  INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS config (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       TEXT NOT NULL,
+    level    TEXT NOT NULL,
+    message  TEXT NOT NULL
+);
 """
 
 STATUS_DONE = "done"
@@ -188,3 +200,58 @@ class Store:
 
     def quota_remaining(self, daily_limit: int) -> int:
         return max(0, daily_limit - self.quota_used())
+
+    # ---------------------------------------------------------- configuração
+    def config_get(self, key: str) -> Optional[str]:
+        with self._lock:
+            cur = self._conn.execute("SELECT value FROM config WHERE key = ?", (key,))
+            row = cur.fetchone()
+            return row["value"] if row else None
+
+    def config_set(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO config (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+            self._conn.commit()
+
+    # ------------------------------------------------------------- histórico
+    def add_event(self, level: str, message: str, keep: int = 500) -> dict:
+        entry = {"ts": _now(), "level": level, "message": message}
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events (ts, level, message) VALUES (?, ?, ?)",
+                (entry["ts"], level, message),
+            )
+            self._conn.execute(
+                "DELETE FROM events WHERE id <= "
+                "(SELECT MAX(id) - ? FROM events)",
+                (keep,),
+            )
+            self._conn.commit()
+        return entry
+
+    def events(self, limit: int = 100) -> list:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT ts, level, message FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+    def all_uploads(self) -> dict:
+        """Mapa asset_id → linha, para a interface cruzar com a lista do Immich."""
+        with self._lock:
+            cur = self._conn.execute("SELECT * FROM uploads")
+            return {row["asset_id"]: dict(row) for row in cur.fetchall()}
+
+    def reset_failures(self) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM uploads WHERE status = ?", (STATUS_FAILED,)
+            )
+            self._conn.commit()
+            return cur.rowcount

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, Iterator, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
 
 import requests
 
@@ -76,6 +76,18 @@ class ImmichClient:
         resp.raise_for_status()
         return resp.json().get("assets", [])
 
+    def albums_of_asset(self, asset_id: str) -> List[Dict]:
+        """Álbuns que contêm este asset (usado para montar a descrição)."""
+        try:
+            resp = self.session.get(
+                self._url("/api/albums"), params={"assetId": asset_id}, timeout=self.timeout
+            )
+            if resp.status_code != 200:
+                return []
+            return resp.json()
+        except (requests.RequestException, ValueError):
+            return []
+
     def resolve_album_ids(self, album_ids: List[str], album_names: List[str]) -> List[str]:
         ids = list(album_ids)
         if album_names:
@@ -93,6 +105,27 @@ class ImmichClient:
             ids.extend(found.values())
         # Preserva a ordem e remove duplicados.
         return list(dict.fromkeys(ids))
+
+    # ------------------------------------------------------------------- assets
+    def asset_detail(self, asset_id: str) -> Dict:
+        """Asset completo: traz `people`, `tags` e o EXIF inteiro."""
+        resp = self.session.get(self._url(f"/api/assets/{asset_id}"), timeout=self.timeout)
+        if resp.status_code == 404:
+            resp = self.session.get(self._url(f"/api/asset/assetById/{asset_id}"), timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def thumbnail(self, asset_id: str, size: str = "preview") -> bytes:
+        """Miniatura do vídeo, usada na interface."""
+        attempts = [
+            (f"/api/assets/{asset_id}/thumbnail", {"size": size}),
+            (f"/api/asset/thumbnail/{asset_id}", {"format": "JPEG"}),
+        ]
+        for path, params in attempts:
+            resp = self.session.get(self._url(path), params=params, timeout=self.timeout)
+            if resp.status_code == 200:
+                return resp.content
+        raise ImmichError(f"Sem miniatura para {asset_id}")
 
     # -------------------------------------------------------------------- busca
     def search_videos(
@@ -161,7 +194,12 @@ class ImmichClient:
                 yield asset
 
     # ----------------------------------------------------------------- download
-    def download_original(self, asset_id: str, dest_path: str) -> int:
+    def download_original(
+        self,
+        asset_id: str,
+        dest_path: str,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> int:
         """Baixa o arquivo original em streaming. Devolve o tamanho em bytes."""
         endpoints = [
             f"/api/assets/{asset_id}/original",
@@ -180,11 +218,14 @@ class ImmichClient:
                         f"Falha ao baixar {asset_id} ({resp.status_code}): {resp.text[:200]}"
                     )
                 os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+                expected = int(resp.headers.get("Content-Length") or 0)
                 total = 0
                 with open(dest_path, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             fh.write(chunk)
                             total += len(chunk)
+                            if on_progress:
+                                on_progress(total, expected)
                 return total
         raise ImmichError(f"Nenhum endpoint de download funcionou para {asset_id}: {last_error}")

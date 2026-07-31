@@ -1,4 +1,4 @@
-"""Testes de fumaça: sobem um Immich falso e exercitam o fluxo em DRY_RUN."""
+"""Testes de fumaça: Immich falso + API real, sem tocar no YouTube."""
 from __future__ import annotations
 
 import json
@@ -8,8 +8,14 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+ALBUNS = [
+    {"id": "alb-1", "albumName": "Natal 2024", "assetCount": 12},
+    {"id": "alb-2", "albumName": "Viagem Litoral", "assetCount": 5},
+]
 
 ASSETS = [
     {
@@ -21,13 +27,18 @@ ASSETS = [
         "duration": "0:02:13.500",
         "isFavorite": True,
         "isArchived": False,
+        "people": [{"id": "p1", "name": "Ana"}, {"id": "p2", "name": "Pedro"}],
+        "tags": [{"id": "t1", "value": "natal"}],
         "exifInfo": {
             "description": "Ceia na casa da vó",
             "city": "Curitiba",
+            "state": "Paraná",
             "country": "Brasil",
             "make": "Google",
             "model": "Pixel 8",
             "fileSizeInByte": 42 * 1024 * 1024,
+            "exifImageWidth": 3840,
+            "exifImageHeight": 2160,
         },
     },
     {
@@ -35,7 +46,6 @@ ASSETS = [
         "type": "VIDEO",
         "originalFileName": "clipe-curto.mp4",
         "localDateTime": "2024-03-02T08:00:00.000Z",
-        "fileCreatedAt": "2024-03-02T11:00:00.000Z",
         "duration": "0:00:01.200",
         "isFavorite": False,
         "isArchived": False,
@@ -44,10 +54,11 @@ ASSETS = [
 ]
 
 VIDEO_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"x" * 4096
+JPEG = bytes.fromhex("ffd8ffdb0043") + b"\x00" * 32 + bytes.fromhex("ffd9")
 
 
 class FakeImmich(BaseHTTPRequestHandler):
-    def log_message(self, *args):  # silencia o log do servidor de teste
+    def log_message(self, *args):
         pass
 
     def _json(self, payload, status=200):
@@ -58,44 +69,59 @@ class FakeImmich(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _bin(self, data, mime):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        parsed = urlparse(self.path)
+        path, query = parsed.path, parse_qs(parsed.query)
+        if path == "/api/server/ping":
+            return self._json({"res": "pong"})
+        if path == "/api/server/version":
+            return self._json({"major": 1, "minor": 119, "patch": 0})
         if self.headers.get("x-api-key") != "chave-de-teste":
             return self._json({"error": "unauthorized"}, 401)
-        if self.path == "/api/server/ping":
-            return self._json({"res": "pong"})
-        if self.path == "/api/users/me":
+        if path == "/api/users/me":
             return self._json({"email": "teste@example.com"})
-        if self.path == "/api/albums":
-            return self._json([{"id": "album-1", "albumName": "Natal"}])
-        if self.path == "/api/albums/album-1":
-            return self._json({"id": "album-1", "assets": ASSETS[:1]})
-        if self.path.endswith("/original"):
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(len(VIDEO_BYTES)))
-            self.end_headers()
-            self.wfile.write(VIDEO_BYTES)
-            return
+        if path == "/api/albums":
+            if "assetId" in query:
+                return self._json([ALBUNS[0]])
+            return self._json(ALBUNS)
+        if path.startswith("/api/albums/"):
+            return self._json({"id": path.rsplit("/", 1)[-1], "assets": ASSETS[:1]})
+        if path.endswith("/thumbnail"):
+            return self._bin(JPEG, "image/jpeg")
+        if path.endswith("/original"):
+            return self._bin(VIDEO_BYTES, "video/mp4")
+        if path.startswith("/api/assets/"):
+            aid = path.rsplit("/", 1)[-1]
+            for a in ASSETS:
+                if a["id"] == aid:
+                    return self._json(a)
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path != "/api/search/metadata":
+        if urlparse(self.path).path != "/api/search/metadata":
             return self._json({"error": "not found"}, 404)
+        if self.headers.get("x-api-key") != "chave-de-teste":
+            return self._json({"error": "unauthorized"}, 401)
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or "{}")
-        assert body["type"] == "VIDEO"
         items = ASSETS if body.get("page", 1) == 1 else []
         if body.get("isFavorite"):
             items = [a for a in items if a["isFavorite"]]
         return self._json({"assets": {"total": len(items), "items": items, "nextPage": None}})
 
 
-class SmokeTest(unittest.TestCase):
+class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeImmich)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}"
 
     @classmethod
@@ -104,134 +130,248 @@ class SmokeTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        os.environ.update(
-            {
-                "IMMICH_URL": self.url,
-                "IMMICH_API_KEY": "chave-de-teste",
-                "STATE_DIR": self.tmp,
-                "DRY_RUN": "true",
-                "RUN_ONCE": "true",
-                "LOG_LEVEL": "WARNING",
-                "MIN_DURATION_SECONDS": "3",
-                "YOUTUBE_TITLE_TEMPLATE": "{basename} ({date})",
-                "YOUTUBE_DESCRIPTION_TEMPLATE": "{description}\\n\\n{city} em {datetime}",
-            }
-        )
-        for key in ("IMMICH_ALBUM_NAMES", "IMMICH_ALBUM_IDS", "ONLY_FAVORITES"):
-            os.environ.pop(key, None)
+        for chave in list(os.environ):
+            if chave.startswith(("IMMICH_", "YOUTUBE_", "GOOGLE_", "ONLY_", "MIN_", "MAX_")):
+                os.environ.pop(chave, None)
+        os.environ["STATE_DIR"] = self.tmp
+        os.environ["IMMICH_AUTO_DETECT"] = "false"
 
-    # ---------------------------------------------------------------- unidade
-    def test_template_e_contexto(self):
-        from app.config import load_config
-        from app.main import build_context, render
 
-        cfg = load_config()
-        ctx = build_context(ASSETS[0])
-        self.assertEqual(render(cfg.title_template, ctx), "PXL_20240115_natal (15/01/2024)")
+# ------------------------------------------------------------------ descrição
+class TestDescricao(Base):
+    def test_titulo_vem_do_nome_do_arquivo(self):
+        from app import describe
+
+        self.assertEqual(describe.build_title(ASSETS[0]), "PXL_20240115_natal")
         self.assertEqual(
-            render(cfg.description_template, ctx),
-            "Ceia na casa da vó\n\nCuritiba em 15/01/2024 19:30",
+            describe.build_title(ASSETS[0], keep_extension=True), "PXL_20240115_natal.mp4"
         )
 
-    def test_template_tolera_placeholder_vazio(self):
-        from app.main import build_context, render
+    def test_descricao_junta_tudo_do_immich(self):
+        from app import describe
 
-        ctx = build_context(ASSETS[1])
-        self.assertEqual(render("{description}\n\n{city} em {date}", ctx), "em 02/03/2024")
-        self.assertEqual(render("{inexistente}x", ctx), "x")
+        texto = describe.build_description(ASSETS[0], ALBUNS[:1], footer="Enviado do Immich.")
+        self.assertIn("Ceia na casa da vó", texto)
+        self.assertIn("15 de janeiro de 2024", texto)
+        self.assertIn("Curitiba, Paraná, Brasil", texto)
+        self.assertIn("Ana, Pedro", texto)
+        self.assertIn("Natal 2024", texto)
+        self.assertIn("natal", texto)
+        self.assertIn("Google Pixel 8", texto)
+        self.assertIn("42.0 MB", texto)
+        self.assertTrue(texto.endswith("Enviado do Immich."))
 
-    def test_duracao(self):
-        from app.immich import parse_duration
+    def test_blocos_desligados_somem(self):
+        from app import describe
 
-        self.assertAlmostEqual(parse_duration("0:02:13.500"), 133.5)
-        self.assertAlmostEqual(parse_duration("0:00:01.200"), 1.2)
-        self.assertEqual(parse_duration(None), 0.0)
-        self.assertEqual(parse_duration("lixo"), 0.0)
+        texto = describe.build_description(
+            ASSETS[0], ALBUNS[:1], enabled={"people": False, "albums": False, "camera": False}
+        )
+        self.assertNotIn("Ana", texto)
+        self.assertNotIn("Natal 2024", texto)
+        self.assertNotIn("Pixel", texto)
+        self.assertIn("Curitiba", texto)
 
-    def test_filtro_duracao_minima(self):
-        from app.config import load_config
-        from app.main import filter_asset
+    def test_video_sem_metadados_nao_quebra(self):
+        from app import describe
 
-        cfg = load_config()
-        self.assertIsNone(filter_asset(ASSETS[0], cfg))
-        self.assertIn("duração", filter_asset(ASSETS[1], cfg))
+        texto = describe.build_description(ASSETS[1], [])
+        self.assertIn("clipe-curto.mp4", texto)
+        self.assertNotIn("📍", texto)
 
-    def test_estado_e_cota(self):
+    def test_formatacoes(self):
+        from app import describe
+
+        self.assertEqual(describe.format_duration("0:02:13.500"), "2min13s")
+        self.assertEqual(describe.format_duration("1:05:00.000"), "1h05min00s")
+        self.assertEqual(describe.format_duration("0:00:09.000"), "9s")
+        self.assertEqual(describe.format_size(42 * 1024 * 1024), "42.0 MB")
+
+
+# -------------------------------------------------------------------- detecção
+class TestDeteccao(Base):
+    def test_normaliza_endereco(self):
+        from app.detect import normalize_url
+
+        self.assertEqual(normalize_url("192.168.1.10"), "http://192.168.1.10:2283")
+        self.assertEqual(normalize_url("192.168.1.10:3001"), "http://192.168.1.10:3001")
+        self.assertEqual(normalize_url("http://immich-server:2283/"), "http://immich-server:2283")
+        self.assertEqual(normalize_url("https://fotos.exemplo.com"), "https://fotos.exemplo.com")
+        self.assertEqual(normalize_url(""), "")
+
+    def test_probe_reconhece_o_immich(self):
+        from app.detect import discover, probe
+
+        self.assertTrue(probe(self.url))
+        self.assertFalse(probe("http://127.0.0.1:1"))
+        achado = discover([self.url])
+        self.assertIsNotNone(achado)
+        self.assertEqual(achado.url, self.url)
+        self.assertEqual(achado.version, "1.119.0")
+
+    def test_ignora_componentes_que_nao_sao_a_api(self):
+        from app.detect import _looks_like_immich
+
+        self.assertTrue(_looks_like_immich({"Image": "ghcr.io/immich-app/immich-server:v1.119", "Names": ["/immich_server"]}))
+        self.assertFalse(_looks_like_immich({"Image": "redis:6", "Names": ["/immich_redis"]}))
+        self.assertFalse(_looks_like_immich({"Image": "ghcr.io/immich-app/immich-machine-learning", "Names": ["/immich_ml"]}))
+        self.assertFalse(_looks_like_immich({"Image": "postgres:16", "Names": ["/db"]}))
+
+
+# ------------------------------------------------------------ estado e ajustes
+class TestEstado(Base):
+    def test_uploads_cota_config_e_eventos(self):
         from app.state import Store
-        from app.youtube import COST_VIDEO_INSERT
 
         store = Store(os.path.join(self.tmp, "state.db"))
-        self.assertFalse(store.is_done("asset-1"))
-        store.mark_done("asset-1", "vid123", "Titulo", "a.mp4")
-        self.assertTrue(store.is_done("asset-1"))
+        self.assertFalse(store.is_done("a1"))
+        store.mark_done("a1", "vid1", "Título", "a.mp4")
+        self.assertTrue(store.is_done("a1"))
+        self.assertFalse(store.should_retry("a1", 3))
 
-        store.mark_failed("asset-2", "boom", "b.mp4")
-        self.assertTrue(store.should_retry("asset-2", max_attempts=3))
-        store.mark_failed("asset-2", "boom", "b.mp4")
-        store.mark_failed("asset-2", "boom", "b.mp4")
-        self.assertFalse(store.should_retry("asset-2", max_attempts=3))
+        for _ in range(3):
+            store.mark_failed("a2", "boom", "b.mp4")
+        self.assertFalse(store.should_retry("a2", 3))
+        self.assertEqual(store.reset_failures(), 1)
+        self.assertTrue(store.should_retry("a2", 3))
 
-        store.quota_add(COST_VIDEO_INSERT)
+        store.quota_add(1600)
         self.assertEqual(store.quota_used(), 1600)
         self.assertEqual(store.quota_remaining(10000), 8400)
+
+        store.config_set("settings", '{"a": 1}')
+        self.assertEqual(store.config_get("settings"), '{"a": 1}')
+
+        store.add_event("info", "oi")
+        self.assertEqual(store.events(5)[0]["message"], "oi")
         store.close()
 
-    def test_download_do_immich(self):
-        from app.immich import ImmichClient
-
-        client = ImmichClient(self.url, "chave-de-teste")
-        client.ping()
-        dest = os.path.join(self.tmp, "video.mp4")
-        size = client.download_original("asset-1", dest)
-        self.assertEqual(size, len(VIDEO_BYTES))
-        self.assertEqual(os.path.getsize(dest), len(VIDEO_BYTES))
-
-    def test_api_key_invalida(self):
-        from app.immich import ImmichClient, ImmichError
-
-        client = ImmichClient(self.url, "errada")
-        with self.assertRaises(ImmichError):
-            client.ping()
-
-    # ------------------------------------------------------------ ponta a ponta
-    def test_run_dry_run_marca_estado(self):
-        from app.main import main
+    def test_ajustes_mesclam_e_escondem_segredos(self):
+        from app.settings import Settings
         from app.state import Store
 
-        self.assertEqual(main(["run", "--once"]), 0)
         store = Store(os.path.join(self.tmp, "state.db"))
-        # asset-2 é curto demais e vira "skipped"; asset-1 seria enviado.
-        self.assertTrue(store.is_done("asset-2"))
-        self.assertEqual(store.get("asset-2")["status"], "skipped")
-        self.assertIsNone(store.get("asset-1"))  # dry run não grava envio
+        cfg = Settings(store)
+        cfg.update({"immich": {"api_key": "secreta"}, "youtube": {"blocks": {"tags": False}}})
+
+        # A mesclagem não pode zerar as outras chaves da mesma seção.
+        self.assertTrue(cfg.get("youtube", "blocks")["people"])
+        self.assertFalse(cfg.get("youtube", "blocks")["tags"])
+        self.assertEqual(cfg.get("immich", "api_key"), "secreta")
+
+        publico = cfg.public_data()
+        self.assertNotIn("api_key", publico["immich"])
+        self.assertTrue(publico["immich"]["api_key_set"])
+
+        # Recarregar do banco precisa manter tudo.
+        outro = Settings(store)
+        self.assertEqual(outro.get("immich", "api_key"), "secreta")
         store.close()
 
-    def test_filtro_por_album(self):
-        from app.config import load_config
-        from app.immich import ImmichClient
-        from app.main import collect_videos
 
-        os.environ["IMMICH_ALBUM_NAMES"] = "Natal"
-        cfg = load_config()
-        client = ImmichClient(self.url, "chave-de-teste")
-        assets = collect_videos(client, cfg)
-        self.assertEqual([a["id"] for a in assets], ["asset-1"])
+# ------------------------------------------------------------------- API HTTP
+class TestAPI(Base):
+    def setUp(self):
+        super().setUp()
+        from fastapi.testclient import TestClient
 
-    def test_album_inexistente_falha_claro(self):
-        from app.config import load_config
-        from app.immich import ImmichClient, ImmichError
-        from app.main import collect_videos
+        from app.server import create_app
 
-        os.environ["IMMICH_ALBUM_NAMES"] = "Não existe"
-        client = ImmichClient(self.url, "chave-de-teste")
-        with self.assertRaises(ImmichError):
-            collect_videos(client, load_config())
+        self.client = TestClient(create_app(self.tmp))
 
-    def test_comandos_list_e_status(self):
-        from app.main import main
+    def test_sem_immich_o_app_fica_parado(self):
+        estado = self.client.get("/api/state").json()
+        self.assertFalse(estado["setup"]["immich_connected"])
+        self.assertFalse(estado["setup"]["onboarding_done"])
 
-        self.assertEqual(main(["list"]), 0)
-        self.assertEqual(main(["status"]), 0)
+        ctx = self.client.app.state.ctx
+        ctx.worker.run_cycle()
+        self.assertEqual(ctx.worker.status()["blocked"], "immich_missing")
+        self.assertEqual(ctx.store.counts(), {})
+
+    def test_conectar_e_listar_videos(self):
+        r = self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["videos"], 2)
+
+        videos = self.client.get("/api/videos").json()
+        self.assertEqual(videos["total"], 2)
+        primeiro = videos["items"][0]
+        self.assertEqual(primeiro["title"], "PXL_20240115_natal")
+        self.assertEqual(primeiro["status"], "pending")
+        self.assertEqual(primeiro["city"], "Curitiba")
+
+        thumb = self.client.get(f"/api/videos/{primeiro['id']}/thumb")
+        self.assertEqual(thumb.status_code, 200)
+        self.assertEqual(thumb.headers["content-type"], "image/jpeg")
+
+    def test_chave_errada_da_erro_claro(self):
+        r = self.client.post("/api/immich/connect", json={"url": self.url, "api_key": "errada"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("inválida", r.json()["detail"])
+
+    def test_previa_usa_metadados_do_immich(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        previa = self.client.get("/api/preview/sample").json()
+        self.assertEqual(previa["title"], "PXL_20240115_natal")
+        self.assertIn("Ana, Pedro", previa["description"])
+        self.assertIn("Natal 2024", previa["description"])
+
+    def test_salvar_ajustes_sem_apagar_segredo(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        r = self.client.put(
+            "/api/settings",
+            json={"immich": {"url": self.url, "api_key": ""}, "schedule": {"interval_minutes": 90}},
+        )
+        self.assertEqual(r.status_code, 200)
+        ctx = self.client.app.state.ctx
+        self.assertEqual(ctx.settings.get("immich", "api_key"), "chave-de-teste")
+        self.assertEqual(ctx.settings.get("schedule", "interval_minutes"), 90)
+
+    def test_filtro_de_duracao_marca_como_ignorado(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.client.put("/api/settings", json={"selection": {"min_duration_seconds": 5}})
+        videos = self.client.get("/api/videos?refresh=true").json()["items"]
+        curto = [v for v in videos if v["filename"] == "clipe-curto.mp4"][0]
+        self.assertEqual(curto["status"], "ignored")
+        self.assertIn("duração", curto["reason"])
+
+    def test_albuns_e_pausa(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        albuns = self.client.get("/api/immich/albums").json()
+        self.assertEqual(albuns[0]["name"], "Natal 2024")
+
+        r = self.client.post("/api/sync/pause", json={"paused": True})
+        self.assertTrue(r.json()["paused"])
+        ctx = self.client.app.state.ctx
+        ctx.worker.run_cycle()
+        self.assertEqual(ctx.worker.status()["phase"], "paused")
+
+    def test_youtube_nao_autorizado_bloqueia_o_envio(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        ctx = self.client.app.state.ctx
+        ctx.worker.run_cycle()
+        self.assertEqual(ctx.worker.status()["blocked"], "youtube_missing")
+        self.assertEqual(ctx.store.counts().get("done", 0), 0)
+
+    def test_interface_e_servida(self):
+        pagina = self.client.get("/")
+        self.assertEqual(pagina.status_code, 200)
+        self.assertIn("Immich", pagina.text)
+        self.assertEqual(self.client.get("/assets/app.js").status_code, 200)
+        self.assertEqual(self.client.get("/assets/styles.css").status_code, 200)
 
 
 if __name__ == "__main__":

@@ -5,30 +5,34 @@ services:
     # image: ghcr.io/guimartins/immich-videos-to-youtube:latest
     container_name: immich2youtube
     restart: unless-stopped
-    env_file:
-      - .env
+    ports:
+      - "8099:8099"
     environment:
-      # Endereço do Immich visto de dentro do container.
-      # Na mesma rede docker: http://immich-server:2283
-      # Em outra stack do ZimaOS: http://<ip-do-zima>:2283
-      IMMICH_URL: ${IMMICH_URL:-http://immich-server:2283}
-      STATE_DIR: /data
       TZ: ${TZ:-America/Sao_Paulo}
+      STATE_DIR: /data
+      PORT: "8099"
+      # Nada mais é obrigatório: Immich e YouTube se configuram pela interface.
     volumes:
-      # Guarda o token do YouTube, o banco de estado e os downloads temporários.
+      # Token do YouTube, banco de estado e downloads temporários.
       - /DATA/AppData/immich2youtube:/data
-    # ZimaOS costuma criar os volumes como root; se rodar com outro usuário,
-    # ajuste o dono de /DATA/AppData/immich2youtube antes.
-    # user: "1000:1000"
-    networks:
-      - immich2youtube
-
-networks:
-  immich2youtube:
-    driver: bridge
-    # Para enxergar o Immich pelo nome do container, use a rede dele:
-    # external: true
-    # name: immich_default
+      # Somente leitura: é assim que o app acha o Immich sozinho no ZimaOS.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    x-casaos:
+      envs:
+        - container: TZ
+          description:
+            en_us: Timezone
+            pt_br: Fuso horário
+      ports:
+        - container: "8099"
+          description:
+            en_us: WebUI port
+            pt_br: Porta da interface
+      volumes:
+        - container: /data
+          description:
+            en_us: Credentials, database and temporary downloads
+            pt_br: Credenciais, banco de dados e downloads temporários
 
 x-casaos:
   architectures:
@@ -36,15 +40,33 @@ x-casaos:
     - arm64
   main: immich2youtube
   author: GuiMartins
-  category: Backup
-  description:
-    en_us: Uploads every video from your Immich library to YouTube.
-    pt_br: Envia todos os vídeos da sua biblioteca Immich para o YouTube.
   developer: GuiMartins
+  category: Backup
   icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/immich.png
-  tagline:
-    en_us: Immich videos to YouTube
-    pt_br: Vídeos do Immich no YouTube
+  index: /
+  port_map: "8099"
+  scheme: http
+  webui_port: 8099
   title:
     en_us: Immich to YouTube
     pt_br: Immich para YouTube
+  tagline:
+    en_us: Send your Immich videos to YouTube
+    pt_br: Manda os vídeos do Immich para o YouTube
+  description:
+    en_us: >-
+      Finds Immich running on the same machine, lists every video in the library
+      and uploads them to your YouTube channel — one at a time, respecting the
+      daily API quota, never sending the same video twice. Title comes from the
+      file name; the description carries everything Immich knows about the video:
+      albums, recognised people, place, date, camera and tags.
+    pt_br: >-
+      Encontra o Immich rodando na mesma máquina, lista todos os vídeos da
+      biblioteca e envia para o seu canal do YouTube — um por vez, respeitando a
+      cota diária da API e sem nunca repetir um vídeo. O título é o nome do
+      arquivo; a descrição leva tudo que o Immich sabe do vídeo: álbuns, pessoas
+      reconhecidas, local, data, câmera e tags.
+  tips:
+    custom:
+      en_us: Immich must be running on this machine, otherwise the app stays idle.
+      pt_br: O Immich precisa estar rodando nesta máquina; sem ele o app fica parado.

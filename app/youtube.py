@@ -9,7 +9,7 @@ import random
 import socket
 import ssl
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import requests
 from google.auth.transport.requests import Request as GoogleRequest
@@ -88,20 +88,67 @@ def load_credentials(path: str, client_id: str, client_secret: str) -> Credentia
     return creds
 
 
-def device_flow(client_id: str, client_secret: str, path: str) -> Credentials:
-    """Fluxo 'TVs and Limited Input devices' — ideal para o ZimaOS (sem browser)."""
+def start_device_flow(client_id: str) -> Dict:
+    """Primeiro passo do fluxo para dispositivos: devolve o código do usuário."""
     resp = requests.post(
         DEVICE_CODE_URI,
         data={"client_id": client_id, "scope": " ".join(SCOPES)},
         timeout=30,
     )
     if resp.status_code != 200:
-        raise AuthError(
-            "Falha ao iniciar o device flow "
-            f"({resp.status_code}): {resp.text[:300]}\n"
-            "Confirme que o OAuth Client foi criado como 'TVs and Limited Input devices'."
+        detail = resp.text[:300]
+        if "invalid_client" in detail:
+            detail = (
+                "o Google não reconheceu esse Client ID. Confirme que ele foi criado "
+                "como 'TVs e dispositivos com entrada limitada'."
+            )
+        raise AuthError(f"Falha ao iniciar a autorização: {detail}")
+    return resp.json()
+
+
+def poll_device_flow(client_id: str, client_secret: str, device_code: str, path: str) -> Dict:
+    """Consulta uma vez se o usuário já autorizou.
+
+    Devolve {"status": "pending"|"slow_down"|"authorized", ...}.
+    """
+    resp = requests.post(
+        TOKEN_URI,
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "device_code": device_code,
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        },
+        timeout=30,
+    )
+    payload = resp.json()
+    if resp.status_code == 200:
+        creds = Credentials(
+            token=payload["access_token"],
+            refresh_token=payload.get("refresh_token"),
+            token_uri=TOKEN_URI,
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=SCOPES,
         )
-    data = resp.json()
+        _save_credentials(creds, path)
+        return {"status": "authorized"}
+
+    error = payload.get("error", "")
+    if error == "authorization_pending":
+        return {"status": "pending"}
+    if error == "slow_down":
+        return {"status": "slow_down"}
+    if error == "access_denied":
+        raise AuthError("Autorização negada na tela do Google.")
+    if error == "expired_token":
+        raise AuthError("O código expirou. Gere um novo.")
+    raise AuthError(f"Erro do Google: {payload.get('error_description') or error or payload}")
+
+
+def device_flow(client_id: str, client_secret: str, path: str) -> Credentials:
+    """Fluxo 'TVs and Limited Input devices' — ideal para o ZimaOS (sem browser)."""
+    data = start_device_flow(client_id)
     interval = int(data.get("interval", 5))
     expires_in = int(data.get("expires_in", 1800))
 
@@ -114,38 +161,12 @@ def device_flow(client_id: str, client_secret: str, path: str) -> Credentials:
     deadline = time.time() + expires_in
     while time.time() < deadline:
         time.sleep(interval)
-        token_resp = requests.post(
-            TOKEN_URI,
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "device_code": data["device_code"],
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            },
-            timeout=30,
-        )
-        payload = token_resp.json()
-        if token_resp.status_code == 200:
-            creds = Credentials(
-                token=payload["access_token"],
-                refresh_token=payload.get("refresh_token"),
-                token_uri=TOKEN_URI,
-                client_id=client_id,
-                client_secret=client_secret,
-                scopes=SCOPES,
-            )
-            _save_credentials(creds, path)
+        result = poll_device_flow(client_id, client_secret, data["device_code"], path)
+        if result["status"] == "authorized":
             print(f"Autorizado. Credenciais salvas em {path}")
-            return creds
-        error = payload.get("error", "")
-        if error == "authorization_pending":
-            continue
-        if error == "slow_down":
+            return load_credentials(path, client_id, client_secret)
+        if result["status"] == "slow_down":
             interval += 5
-            continue
-        if error == "access_denied":
-            raise AuthError("Autorização negada pelo usuário.")
-        raise AuthError(f"Erro no device flow: {payload}")
     raise AuthError("Tempo esgotado esperando a autorização.")
 
 
@@ -229,6 +250,7 @@ class YouTubeUploader:
         default_language: str = "pt-BR",
         recording_date: Optional[str] = None,
         max_retries: int = 8,
+        on_progress: Optional[Callable[[float], None]] = None,
     ) -> str:
         body: Dict = {
             "snippet": {
@@ -259,9 +281,12 @@ class YouTubeUploader:
         while response is None:
             try:
                 status, response = request.next_chunk()
-                if status and int(status.progress() * 100) // 10 > last_progress:
-                    last_progress = int(status.progress() * 100) // 10
-                    log.info("  upload %d%%", int(status.progress() * 100))
+                if status:
+                    if on_progress:
+                        on_progress(status.progress())
+                    if int(status.progress() * 100) // 10 > last_progress:
+                        last_progress = int(status.progress() * 100) // 10
+                        log.info("  upload %d%%", int(status.progress() * 100))
                 attempt = 0
             except HttpError as exc:
                 if _is_quota_error(exc):
