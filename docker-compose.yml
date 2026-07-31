@@ -6,23 +6,19 @@ services:
     container_name: immich2youtube
     restart: unless-stopped
     ports:
-      - "8099:8099"
+      - "${WEBUI_PORT:-8099}:8099"
     environment:
-      TZ: ${TZ:-America/Sao_Paulo}
       STATE_DIR: /data
       PORT: "8099"
-      # Nada mais é obrigatório: Immich e YouTube se configuram pela interface.
+      # Nada mais é obrigatório: Immich, YouTube, filtros e ritmo se configuram
+      # pela interface. As datas e horas aparecem no fuso de quem está olhando.
     volumes:
       # Token do YouTube, banco de estado e downloads temporários.
-      - /DATA/AppData/immich2youtube:/data
-      # Somente leitura: é assim que o app acha o Immich sozinho no ZimaOS.
+      # No ZimaOS o padrão costuma ser /DATA/AppData/immich2youtube.
+      - ${APP_DATA:-./data}:/data
+      # Somente leitura: é assim que o app acha o Immich sozinho.
       - /var/run/docker.sock:/var/run/docker.sock:ro
     x-casaos:
-      envs:
-        - container: TZ
-          description:
-            en_us: Timezone
-            pt_br: Fuso horário
       ports:
         - container: "8099"
           description:

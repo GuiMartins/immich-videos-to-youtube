@@ -7,6 +7,7 @@ import os
 import queue
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query
@@ -123,6 +124,39 @@ def create_app(state_dir: Optional[str] = None) -> FastAPI:
     @api.get("/api/logs")
     def get_logs(limit: int = Query(80, ge=1, le=500)) -> List[Dict]:
         return ctx.store.events(limit)
+
+    @api.get("/api/stats")
+    def get_stats() -> Dict:
+        """Números do acompanhamento: total, ritmo e previsão de término."""
+        estatisticas = ctx.store.stats()
+        status = ctx.worker.status()
+        itens = ctx.video_list()
+
+        na_fila = len([v for v in itens if v["status"] == "pending"])
+        por_dia = max(1, status["quota"]["uploads_per_day"])
+        dias_restantes = -(-na_fila // por_dia) if na_fila else 0  # arredonda para cima
+        previsao = ""
+        if dias_restantes:
+            # Hoje ainda cabem os que sobraram da cota; o resto vai para os próximos dias.
+            faltam_hoje = min(na_fila, status["quota"]["remaining_uploads"])
+            restante = na_fila - faltam_hoje
+            dias = -(-restante // por_dia) if restante else 0
+            previsao = (datetime.now(timezone.utc) + timedelta(days=dias)).isoformat()
+
+        return {
+            **estatisticas,
+            "library_total": len(itens),
+            "pending": na_fila,
+            "ignored": len([v for v in itens if v["status"] in ("ignored", "skipped")]),
+            "failed": len([v for v in itens if v["status"] == "failed"]),
+            "uploads_per_day": por_dia,
+            "days_left": dias_restantes,
+            "estimated_finish": previsao,
+        }
+
+    @api.get("/api/history")
+    def get_history(limit: int = Query(30, ge=1, le=200)) -> List[Dict]:
+        return ctx.store.history(limit)
 
     @api.get("/api/events")
     def stream_events() -> StreamingResponse:
@@ -314,6 +348,52 @@ def create_app(state_dir: Optional[str] = None) -> FastAPI:
             raise HTTPException(404, f"Vídeo não encontrado: {exc}") from exc
         return {"title": meta["title"], "description": meta["description"]}
 
+    @api.get("/api/videos/{asset_id}/detail")
+    def video_detail(asset_id: str) -> Dict:
+        """Tudo sobre um vídeo: metadados, o que será publicado e o histórico."""
+        client = ctx.worker.client()
+        if client is None:
+            raise HTTPException(400, "Immich não conectado.")
+        try:
+            asset = client.asset_detail(asset_id)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(404, f"Vídeo não encontrado: {exc}") from exc
+
+        yt_cfg = ctx.settings.section("youtube")
+        albuns = client.albums_of_asset(asset_id)
+        registro = ctx.store.get(asset_id)
+        exif = asset.get("exifInfo") or {}
+        return {
+            "id": asset_id,
+            "filename": asset.get("originalFileName", ""),
+            "title": describe.build_title(asset, yt_cfg.get("keep_extension", False)),
+            "description": describe.build_description(
+                asset, albuns, yt_cfg.get("blocks"), yt_cfg.get("footer", "")
+            ),
+            "status": registro["status"] if registro else "pending",
+            "video_id": (registro["video_id"] if registro else "") or "",
+            "attempts": registro["attempts"] if registro else 0,
+            "last_error": (registro["last_error"] if registro else "") or "",
+            "updated_at": (registro["updated_at"] if registro else "") or "",
+            "skip_reason": ctx.worker.skip_reason(asset) or "",
+            "meta": {
+                "taken_at": asset.get("localDateTime") or asset.get("fileCreatedAt") or "",
+                "duration": describe.format_duration(asset.get("duration")),
+                "size": describe.format_size(exif.get("fileSizeInByte")),
+                "resolution": (
+                    f"{exif.get('exifImageWidth')}x{exif.get('exifImageHeight')}"
+                    if exif.get("exifImageWidth")
+                    else ""
+                ),
+                "camera": " ".join(filter(None, [exif.get("make"), exif.get("model")])),
+                "location": describe.location_line(exif),
+                "people": describe.people_names(asset),
+                "tags": describe.tag_names(asset),
+                "albums": [a.get("albumName", "") for a in albuns],
+                "favorite": bool(asset.get("isFavorite")),
+            },
+        }
+
     @api.get("/api/preview/sample")
     def preview_sample() -> Dict:
         """Mostra como ficará a descrição, usando o primeiro vídeo pendente."""
@@ -348,6 +428,9 @@ def create_app(state_dir: Optional[str] = None) -> FastAPI:
             limpo.get(secao, {}).pop("client_secret_set", None)
 
         ctx.settings.update(limpo)
+        # O nível de log vale na hora, sem reiniciar o container.
+        nivel = str(ctx.settings.get("advanced", "log_level", "INFO")).upper()
+        logging.getLogger().setLevel(getattr(logging, nivel, logging.INFO))
         ctx.invalidate_videos()
         ctx.worker.trigger()
         return ctx.settings.public_data()
