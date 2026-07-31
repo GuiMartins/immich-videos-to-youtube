@@ -14,7 +14,7 @@ from . import describe, detect
 from . import youtube as yt
 from .immich import ImmichClient, ImmichError, parse_duration
 from .settings import Settings
-from .state import Store
+from .state import Store, quota_resets_at
 
 log = logging.getLogger("worker")
 
@@ -34,6 +34,37 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class RateMeter:
+    """Velocidade média suavizada, para mostrar MB/s e tempo restante."""
+
+    def __init__(self, smoothing: float = 0.3) -> None:
+        self.smoothing = smoothing
+        self.reset()
+
+    def reset(self) -> None:
+        self._t = time.time()
+        self._bytes = 0
+        self.speed = 0.0
+
+    def update(self, bytes_done: int) -> float:
+        agora = time.time()
+        dt = agora - self._t
+        if dt < 0.75:
+            return self.speed
+        instantanea = max(0.0, (bytes_done - self._bytes) / dt)
+        self.speed = (
+            instantanea if self.speed == 0 else
+            self.smoothing * instantanea + (1 - self.smoothing) * self.speed
+        )
+        self._t, self._bytes = agora, bytes_done
+        return self.speed
+
+    def eta(self, bytes_done: int, bytes_total: int) -> int:
+        if not bytes_total or self.speed <= 0 or bytes_done >= bytes_total:
+            return 0
+        return int((bytes_total - bytes_done) / self.speed)
+
+
 class Worker:
     def __init__(self, store: Store, settings: Settings, state_dir: str) -> None:
         self.store = store
@@ -49,6 +80,7 @@ class Worker:
         self._client: Optional[ImmichClient] = None
         self._client_key = ""
 
+        self._rate = RateMeter()
         self._progress: Dict = {
             "phase": PHASE_IDLE,
             "blocked": "",
@@ -58,10 +90,17 @@ class Worker:
             "percent": 0.0,
             "bytes_done": 0,
             "bytes_total": 0,
+            "speed_bps": 0.0,
+            "eta_seconds": 0,
+            "started_at": "",
+            "attempt": 0,
+            "queue_index": 0,
+            "queue_total": 0,
             "next_run_at": "",
             "last_run_at": "",
             "pending": 0,
             "scanned": 0,
+            "sent_this_run": 0,
         }
         self._last_emit = 0.0
 
@@ -105,6 +144,14 @@ class Worker:
         counts = self.store.counts()
         quota_limit = int(self.settings.get("schedule", "daily_quota", 10000))
         used = self.store.quota_used()
+        por_dia = max(1, quota_limit // yt.COST_VIDEO_INSERT)
+        por_rodada = int(self.settings.get("schedule", "max_per_run", 0) or 0)
+        if por_rodada:
+            rodadas_por_dia = max(
+                1, (24 * 60) // max(1, int(self.settings.get("schedule", "interval_minutes", 360)))
+            )
+            por_dia = min(por_dia, por_rodada * rodadas_por_dia)
+
         return {
             **self._progress,
             "paused": bool(self.settings.get("schedule", "paused", False)),
@@ -116,7 +163,10 @@ class Worker:
             "quota": {
                 "used": used,
                 "limit": quota_limit,
+                "cost_per_upload": yt.COST_VIDEO_INSERT,
                 "remaining_uploads": max(0, quota_limit - used) // yt.COST_VIDEO_INSERT,
+                "resets_at": quota_resets_at(),
+                "uploads_per_day": por_dia,
             },
         }
 
@@ -127,9 +177,10 @@ class Worker:
         url, key = immich.get("url", ""), immich.get("api_key", "")
         if not url or not key:
             return None
-        cache_key = f"{url}|{key}"
+        timeout = int(self.settings.get("advanced", "immich_timeout", 60))
+        cache_key = f"{url}|{key}|{timeout}"
         if self._client is None or self._client_key != cache_key:
-            self._client = ImmichClient(url, key)
+            self._client = ImmichClient(url, key, timeout)
             self._client_key = cache_key
         return self._client
 
@@ -247,18 +298,22 @@ class Worker:
                 self.settings.get("youtube", "client_id", ""),
                 self.settings.get("youtube", "client_secret", ""),
             )
-            uploader = yt.YouTubeUploader(creds)
+            uploader = yt.YouTubeUploader(
+                creds, int(self.settings.get("advanced", "chunk_size_mb", 16))
+            )
         except yt.AuthError as exc:
             self.emit("error", f"Autorização do YouTube inválida: {exc}")
             self._set_progress(phase=PHASE_BLOCKED, blocked=BLOCK_YOUTUBE)
             return
 
         enviados = 0
+        self._set_progress(queue_total=min(limite, len(pending)), queue_index=0, sent_this_run=0)
         for asset in pending:
             if self._stop.is_set() or self.settings.get("schedule", "paused", False):
                 break
             if enviados >= limite:
                 break
+            self._set_progress(queue_index=enviados + 1)
 
             motivo = self.skip_reason(asset)
             if motivo:
@@ -269,7 +324,9 @@ class Worker:
             try:
                 self.process(asset, client, uploader)
                 enviados += 1
-                self._set_progress(pending=max(0, self._progress["pending"] - 1))
+                self._set_progress(
+                    pending=max(0, self._progress["pending"] - 1), sent_this_run=enviados
+                )
             except yt.QuotaExceeded:
                 self.emit("warn", "O YouTube recusou por cota. Paro por hoje.")
                 self.store.quota_add(quota_limit)
@@ -280,7 +337,17 @@ class Worker:
                 self.store.mark_failed(asset["id"], str(exc), asset.get("originalFileName", ""))
                 self.emit("error", f"Falhou {asset.get('originalFileName')}: {exc}")
 
-        self._set_progress(phase=PHASE_IDLE, percent=0.0, filename="", asset_id="")
+        self._set_progress(
+            phase=PHASE_IDLE,
+            percent=0.0,
+            filename="",
+            asset_id="",
+            title="",
+            speed_bps=0.0,
+            eta_seconds=0,
+            queue_index=0,
+            queue_total=0,
+        )
         self.emit("info", f"Rodada concluída: {enviados} envio(s).")
 
     # ----------------------------------------------------------------- upload
@@ -318,6 +385,8 @@ class Worker:
         destino = os.path.join(
             self.tmp_dir, f"{asset['id']}{os.path.splitext(filename)[1] or '.mp4'}"
         )
+        registro = self.store.get(asset["id"])
+        self._rate.reset()
         self._set_progress(
             phase=PHASE_DOWNLOADING,
             asset_id=asset["id"],
@@ -326,22 +395,47 @@ class Worker:
             percent=0.0,
             bytes_done=0,
             bytes_total=esperado,
+            speed_bps=0.0,
+            eta_seconds=0,
+            started_at=_now_iso(),
+            attempt=(registro["attempts"] if registro else 0) + 1,
         )
         self.emit("info", f"Baixando {filename}")
 
         try:
             def no_download(feitos: int, total: int) -> None:
                 alvo = total or esperado
+                velocidade = self._rate.update(feitos)
                 self._set_progress(
                     bytes_done=feitos,
                     bytes_total=alvo,
                     percent=(feitos / alvo * 100) if alvo else 0.0,
+                    speed_bps=velocidade,
+                    eta_seconds=self._rate.eta(feitos, alvo),
                 )
 
-            client.download_original(asset["id"], destino, on_progress=no_download)
+            tamanho = client.download_original(asset["id"], destino, on_progress=no_download)
 
-            self._set_progress(phase=PHASE_UPLOADING, percent=0.0)
+            self._rate.reset()
+            self._set_progress(
+                phase=PHASE_UPLOADING,
+                percent=0.0,
+                bytes_done=0,
+                bytes_total=tamanho,
+                speed_bps=0.0,
+                eta_seconds=0,
+            )
             self.emit("info", f"Enviando {filename} como “{meta['title']}”")
+
+            def no_upload(fracao: float) -> None:
+                feitos = int(fracao * tamanho)
+                velocidade = self._rate.update(feitos)
+                self._set_progress(
+                    percent=fracao * 100,
+                    bytes_done=feitos,
+                    speed_bps=velocidade,
+                    eta_seconds=self._rate.eta(feitos, tamanho),
+                )
 
             yt_cfg = self.settings.section("youtube")
             video_id = uploader.upload(
@@ -352,11 +446,19 @@ class Worker:
                 category_id=yt_cfg.get("category_id", "22"),
                 privacy_status=yt_cfg.get("privacy", "private"),
                 made_for_kids=yt_cfg.get("made_for_kids", False),
+                default_language=yt_cfg.get("default_language", "pt-BR"),
                 recording_date=_recording_date(meta["asset"]),
-                on_progress=lambda frac: self._set_progress(percent=frac * 100),
+                on_progress=no_upload,
             )
             self.store.quota_add(yt.COST_VIDEO_INSERT)
-            self.store.mark_done(asset["id"], video_id, meta["title"], filename)
+            self.store.mark_done(
+                asset["id"],
+                video_id,
+                meta["title"],
+                filename,
+                size_bytes=tamanho,
+                duration=meta["asset"].get("duration") or "",
+            )
             self.emit("success", f"Enviado: {meta['title']} → youtu.be/{video_id}")
 
             playlist = yt_cfg.get("playlist_id", "")

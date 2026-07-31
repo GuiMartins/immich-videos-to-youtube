@@ -63,6 +63,7 @@ def defaults() -> Dict[str, Any]:
             "tags": _env_list("YOUTUBE_TAGS"),
             "made_for_kids": _env_bool("YOUTUBE_MADE_FOR_KIDS", False),
             "keep_extension": _env_bool("YOUTUBE_KEEP_EXTENSION", False),
+            "default_language": _env("YOUTUBE_DEFAULT_LANGUAGE", "pt-BR"),
             "footer": _env("YOUTUBE_FOOTER", "Enviado automaticamente do Immich."),
             "blocks": dict(DEFAULT_BLOCKS),
         },
@@ -83,6 +84,11 @@ def defaults() -> Dict[str, Any]:
             "max_per_run": _env_int("MAX_UPLOADS_PER_RUN", 0),
             "max_attempts": _env_int("MAX_ATTEMPTS", 3),
             "paused": _env_bool("START_PAUSED", False),
+        },
+        "advanced": {
+            "immich_timeout": _env_int("IMMICH_TIMEOUT", 60),
+            "chunk_size_mb": _env_int("UPLOAD_CHUNK_SIZE_MB", 16),
+            "log_level": _env("LOG_LEVEL", "INFO").upper(),
         },
         "onboarding": {"done": False},
     }

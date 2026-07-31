@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -365,6 +366,80 @@ class TestAPI(Base):
         ctx.worker.run_cycle()
         self.assertEqual(ctx.worker.status()["blocked"], "youtube_missing")
         self.assertEqual(ctx.store.counts().get("done", 0), 0)
+
+    def test_estatisticas_e_previsao(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        ctx = self.client.app.state.ctx
+        ctx.store.mark_done("asset-1", "vid1", "PXL", "PXL_20240115_natal.mp4", 42 * 1024**2, "0:02:13.500")
+        ctx.invalidate_videos()
+
+        e = self.client.get("/api/stats").json()
+        self.assertEqual(e["uploaded"], 1)
+        self.assertEqual(e["uploaded_bytes"], 42 * 1024**2)
+        self.assertEqual(e["library_total"], 2)
+        self.assertEqual(e["pending"], 1)
+        self.assertEqual(e["uploads_per_day"], 6)  # 10000 / 1600
+        self.assertEqual(len(e["per_day"]), 14)
+        self.assertEqual(e["per_day"][-1]["count"], 1)  # o de hoje
+
+        historico = self.client.get("/api/history").json()
+        self.assertEqual(historico[0]["asset_id"], "asset-1")
+        self.assertEqual(historico[0]["size_bytes"], 42 * 1024**2)
+
+    def test_previsao_respeita_o_teto_por_rodada(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.client.put(
+            "/api/settings",
+            json={"schedule": {"max_per_run": 1, "interval_minutes": 720}},
+        )
+        e = self.client.get("/api/stats").json()
+        self.assertEqual(e["uploads_per_day"], 2)  # 1 por rodada × 2 rodadas ao dia
+
+    def test_detalhe_do_video(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        d = self.client.get("/api/videos/asset-1/detail").json()
+        self.assertEqual(d["title"], "PXL_20240115_natal")
+        self.assertEqual(d["status"], "pending")
+        self.assertIn("Ana", d["meta"]["people"])
+        self.assertIn("Natal 2024", d["meta"]["albums"])
+        self.assertEqual(d["meta"]["resolution"], "3840x2160")
+        self.assertEqual(d["meta"]["duration"], "2min13s")
+        self.assertIn("Curitiba", d["meta"]["location"])
+        self.assertIn("Ana, Pedro", d["description"])
+
+    def test_detalhe_mostra_o_motivo_de_ser_ignorado(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.client.put("/api/settings", json={"selection": {"min_duration_seconds": 5}})
+        d = self.client.get("/api/videos/asset-2/detail").json()
+        self.assertIn("duração", d["skip_reason"])
+
+    def test_ajustes_avancados_valem_na_hora(self):
+        ctx = self.client.app.state.ctx
+        r = self.client.put(
+            "/api/settings",
+            json={"advanced": {"immich_timeout": 15, "chunk_size_mb": 8, "log_level": "DEBUG"}},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(ctx.settings.get("advanced", "immich_timeout"), 15)
+
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.assertEqual(ctx.worker.client().timeout, 15)
+
+    def test_cota_informa_quando_renova(self):
+        cota = self.client.get("/api/state").json()["status"]["quota"]
+        self.assertEqual(cota["cost_per_upload"], 1600)
+        self.assertEqual(cota["uploads_per_day"], 6)
+        self.assertTrue(cota["resets_at"] > datetime.now(timezone.utc).isoformat())
 
     def test_interface_e_servida(self):
         pagina = self.client.get("/")

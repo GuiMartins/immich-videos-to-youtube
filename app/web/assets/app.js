@@ -66,14 +66,59 @@ const dateBR = (iso) => {
   return isNaN(d) ? '' : d.toLocaleDateString('pt-BR');
 };
 
+// O servidor guarda tudo em UTC; quem converte para o fuso de quem olha é o navegador.
+const horaLocal = (iso) => {
+  if (!iso) return '';
+  const d = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : iso + 'Z');
+  return isNaN(d) ? '' : d.toLocaleTimeString('pt-BR', { hour12: false });
+};
+
+const dataHoraBR = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d)
+    ? ''
+    : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+};
+
+const fmtBytes = (n) => {
+  if (!n) return '0 MB';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v < 10 && i > 1 ? 1 : 0)} ${u[i]}`;
+};
+
+const fmtSpeed = (bps) => (bps > 0 ? `${fmtBytes(bps)}/s` : '—');
+
+const fmtSegundos = (s) => {
+  if (!s || s < 0) return '—';
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}min${String(Math.round(s % 60)).padStart(2, '0')}s`;
+  const h = Math.floor(s / 3600);
+  return `${h}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}min`;
+};
+
+// Faltando quanto para um instante futuro, em texto curto.
+const faltam = (iso) => {
+  if (!iso) return '—';
+  const s = (new Date(iso) - new Date()) / 1000;
+  return s <= 0 ? 'agora' : fmtSegundos(s);
+};
+
+const plural = (n, um, muitos) => `${n} ${n === 1 ? um : muitos}`;
+
 /* ----------------------------------------------------------------- estado */
 const S = {
   state: null,
+  stats: null,
   view: 'painel',
   videos: [],
   videosTotal: 0,
   filter: 'all',
   logs: [],
+  logFilter: 'all',
   loadingVideos: false,
   wizard: { step: 1, detecting: false, found: null, device: null, polling: null, preview: null },
 };
@@ -104,6 +149,33 @@ const BLOCK_LABELS = {
   technical: ['Resolução e duração', 'Dados técnicos do arquivo'],
   file: ['Arquivo original', 'Nome e tamanho do arquivo'],
 };
+
+// Categorias aceitas pela API do YouTube em qualquer região.
+const CATEGORIAS = [
+  ['22', 'Pessoas e blogs'],
+  ['1', 'Filmes e animação'],
+  ['2', 'Automóveis e veículos'],
+  ['10', 'Música'],
+  ['15', 'Animais de estimação'],
+  ['17', 'Esportes'],
+  ['19', 'Viagens e eventos'],
+  ['20', 'Jogos'],
+  ['23', 'Comédia'],
+  ['24', 'Entretenimento'],
+  ['26', 'Estilo de vida e faça você mesmo'],
+  ['27', 'Educação'],
+  ['28', 'Ciência e tecnologia'],
+];
+
+const IDIOMAS = [
+  ['pt-BR', 'Português (Brasil)'],
+  ['pt-PT', 'Português (Portugal)'],
+  ['en-US', 'Inglês'],
+  ['es-ES', 'Espanhol'],
+  ['fr-FR', 'Francês'],
+  ['de-DE', 'Alemão'],
+  ['it-IT', 'Italiano'],
+];
 
 /* ------------------------------------------------------------------ ícone */
 const LOGO = `<svg viewBox="0 0 64 64" aria-hidden="true">
@@ -522,6 +594,94 @@ function render() {
 }
 
 /* -------------------------------------------------------------- painel */
+function cardGeral() {
+  const e = S.stats;
+  if (!e) return '<div class="card"><div class="skel" style="height:86px"></div></div>';
+
+  const total = e.library_total || 0;
+  const enviados = e.uploaded || 0;
+  const pct = total ? (enviados / total) * 100 : 0;
+  const previsao = e.estimated_finish
+    ? `previsão de terminar em <b>${h(dateBR(e.estimated_finish))}</b>`
+    : enviados
+    ? 'biblioteca em dia'
+    : 'nada enviado ainda';
+
+  return `<div class="card" id="geral">
+    <div class="card-head">
+      <h2>Progresso da biblioteca</h2>
+      <span class="sub">${h(fmtBytes(e.uploaded_bytes))} já enviados</span>
+    </div>
+    <div class="row between" style="align-items:flex-end;margin-bottom:12px">
+      <div>
+        <span style="font-size:32px;font-weight:680;letter-spacing:-.03em">${enviados}</span>
+        <span class="faint" style="font-size:15px"> de ${total} vídeos</span>
+      </div>
+      <div class="muted" style="font-size:13px">${pct.toFixed(1)}%</div>
+    </div>
+    <div class="bar" style="height:10px"><i style="width:${pct}%"></i></div>
+    <div class="row between mt" style="font-size:12.5px" class="faint">
+      <span class="faint">${h(plural(e.pending || 0, 'vídeo na fila', 'vídeos na fila'))}${
+        e.ignored ? ` · ${h(plural(e.ignored, 'ignorado', 'ignorados'))}` : ''
+      }</span>
+      <span class="faint">${
+        e.days_left ? `~${h(plural(e.days_left, 'dia', 'dias'))} no ritmo atual · ` : ''
+      }${previsao}</span>
+    </div>
+  </div>`;
+}
+
+function cardRitmo() {
+  const e = S.stats;
+  if (!e || !e.per_day) return '';
+  const maximo = Math.max(1, ...e.per_day.map((d) => d.count));
+  const barras = e.per_day
+    .map((d) => {
+      const altura = d.count ? Math.max(8, (d.count / maximo) * 100) : 3;
+      const dia = d.day.slice(8, 10) + '/' + d.day.slice(5, 7);
+      return `<div class="spark" title="${h(dia)}: ${d.count} envio(s)">
+        <i style="height:${altura}%;${d.count ? '' : 'opacity:.3'}"></i>
+      </div>`;
+    })
+    .join('');
+  const soma = e.per_day.reduce((a, d) => a + d.count, 0);
+  return `<div class="card">
+    <div class="card-head">
+      <h2>Últimos 14 dias</h2>
+      <span class="sub">${h(plural(soma, 'envio', 'envios'))}</span>
+    </div>
+    <div class="sparkline">${barras}</div>
+    <div class="row between mt faint" style="font-size:11.5px">
+      <span>${h(e.per_day[0] ? dateBR(e.per_day[0].day) : '')}</span>
+      <span>hoje</span>
+    </div>
+  </div>`;
+}
+
+function cardCota() {
+  const q = S.state.status.quota;
+  const pct = q.limit ? Math.min(100, (q.used / q.limit) * 100) : 0;
+  return `<div class="card" id="cota">
+    <div class="card-head">
+      <h2>Cota do YouTube hoje</h2>
+      <span class="sub" data-countdown="${h(q.resets_at || '')}">renova em ${h(faltam(q.resets_at))}</span>
+    </div>
+    <div class="row between" style="align-items:flex-end;margin-bottom:10px">
+      <div>
+        <span style="font-size:26px;font-weight:660">${q.remaining_uploads}</span>
+        <span class="faint" style="font-size:14px"> envios ainda cabem</span>
+      </div>
+      <span class="faint mono" style="font-size:12px">${q.used} / ${q.limit}</span>
+    </div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="faint mt" style="font-size:12px">
+      Cada envio custa ${q.cost_per_upload} unidades — no seu limite, ${h(
+        plural(q.uploads_per_day, 'vídeo por dia', 'vídeos por dia')
+      )}.
+    </div>
+  </div>`;
+}
+
 function cardAgora() {
   const st = S.state.status;
   const fase = st.paused ? 'paused' : st.phase;
@@ -548,30 +708,60 @@ function cardAgora() {
   if (fase === 'downloading' || fase === 'uploading') {
     const pct = Math.max(0, Math.min(100, st.percent || 0));
     const thumb = st.asset_id ? `background-image:url(/api/videos/${st.asset_id}/thumb)` : '';
+    const etapas = [
+      ['downloading', 'Baixando do Immich'],
+      ['uploading', 'Enviando ao YouTube'],
+    ]
+      .map(([k, t], i) => {
+        const estado = fase === k ? 'on' : i === 0 ? 'ok' : '';
+        return `<span class="chip ${estado}">${estado === 'ok' ? '✓' : i + 1} ${t}</span>`;
+      })
+      .join('');
+
     return `<div class="card" id="now">
       <div class="now">
         <div class="thumb" style="${thumb}"></div>
         <div class="info">
-          <div class="phase">${h(PHASES[fase])}</div>
-          <div class="name">${h(st.title || st.filename)}</div>
-          <div class="bar live"><i style="width:${pct}%"></i></div>
-          <div class="meta">
-            <span>${h(st.filename)}</span>
-            <span>${pct.toFixed(0)}%</span>
+          <div class="row between" style="margin-bottom:2px">
+            <div class="phase">${h(PHASES[fase])}</div>
+            ${
+              st.queue_total
+                ? `<span class="faint" style="font-size:12px">vídeo ${st.queue_index} de ${st.queue_total} desta rodada</span>`
+                : ''
+            }
           </div>
+          <div class="name" title="${h(st.filename)}">${h(st.title || st.filename)}</div>
+          <div class="chips">${etapas}</div>
+          <div class="bar live" style="margin-top:10px"><i style="width:${pct}%"></i></div>
+          <div class="meta">
+            <span>${h(fmtBytes(st.bytes_done))} de ${h(fmtBytes(st.bytes_total))} · ${h(fmtSpeed(st.speed_bps))}</span>
+            <span><b style="color:var(--text)">${pct.toFixed(0)}%</b> · falta ${h(fmtSegundos(st.eta_seconds))}</span>
+          </div>
+          ${
+            st.attempt > 1
+              ? `<div class="faint mt" style="font-size:12px">tentativa ${st.attempt}</div>`
+              : ''
+          }
         </div>
       </div>
     </div>`;
   }
 
-  const prox = st.next_run_at ? `Próxima verificação ${relTime(st.next_run_at)}` : 'Aguardando';
+  const prox = st.next_run_at
+    ? `Próxima verificação em <span data-countdown="${h(st.next_run_at)}">${h(faltam(st.next_run_at))}</span>`
+    : 'Aguardando';
   return `<div class="card" id="now">
     <div class="now">
       <div class="thumb" style="display:grid;place-items:center;font-size:26px">${fase === 'paused' ? '⏸️' : '💤'}</div>
       <div class="info">
         <div class="phase">${h(PHASES[fase] || fase)}</div>
         <div class="name">${fase === 'paused' ? 'Envios pausados por você' : prox}</div>
-        <div class="meta"><span>${st.pending || 0} na fila</span><span>${st.scanned || 0} vídeos no Immich</span></div>
+        <div class="meta">
+          <span>${h(plural(st.pending || 0, 'vídeo na fila', 'vídeos na fila'))}</span>
+          <span>${
+            st.sent_this_run ? `${h(plural(st.sent_this_run, 'envio', 'envios'))} na última rodada` : ''
+          }</span>
+        </div>
       </div>
     </div>
   </div>`;
@@ -580,18 +770,13 @@ function cardAgora() {
 function cardStats() {
   const st = S.state.status;
   const c = st.counts;
-  const q = st.quota;
-  const usoPct = q.limit ? Math.min(100, (q.used / q.limit) * 100) : 0;
+  const e = S.stats || {};
   return `
     <div class="grid stats" id="stats">
       <div class="card stat ok"><div class="n">${c.done}</div><div class="k">enviados</div></div>
-      <div class="card stat"><div class="n">${st.pending || 0}</div><div class="k">na fila</div></div>
+      <div class="card stat"><div class="n">${e.pending ?? st.pending ?? 0}</div><div class="k">na fila</div></div>
       <div class="card stat err"><div class="n">${c.failed}</div><div class="k">com falha</div></div>
-      <div class="card stat warn">
-        <div class="n">${q.remaining_uploads}</div>
-        <div class="k">ainda cabem hoje</div>
-        <div class="bar" style="margin-top:10px"><i style="width:${usoPct}%"></i></div>
-      </div>
+      <div class="card stat warn"><div class="n">${c.skipped}</div><div class="k">ignorados pelos filtros</div></div>
     </div>`;
 }
 
@@ -600,13 +785,21 @@ function renderDash() {
   renderShell(`
     <div class="grid" style="gap:18px">
       ${cardAgora()}
+      ${cardGeral()}
       ${cardStats()}
       <div class="grid two">
         <div class="card flush">
           <div style="padding:20px 22px 0">
             <div class="card-head">
               <h2>Atividade</h2>
-              <span class="sub">ao vivo</span>
+              <div class="seg sm" id="logfiltro">
+                ${[['all', 'Tudo'], ['success', 'Envios'], ['error', 'Erros']]
+                  .map(
+                    ([k, t]) =>
+                      `<button data-l="${k}" class="${S.logFilter === k ? 'on' : ''}">${t}</button>`
+                  )
+                  .join('')}
+              </div>
             </div>
           </div>
           <div class="log" id="log" style="padding:0 22px 18px">${linhasLog()}</div>
@@ -635,7 +828,19 @@ function renderDash() {
           </div>
         </div>
       </div>
+      <div class="grid two">
+        ${cardCota()}
+        ${cardRitmo()}
+      </div>
     </div>`);
+
+  $$('#logfiltro button').forEach((b) => {
+    b.onclick = () => {
+      S.logFilter = b.dataset.l;
+      $$('#logfiltro button').forEach((x) => x.classList.toggle('on', x === b));
+      $('#log').innerHTML = linhasLog();
+    };
+  });
 
   $('#now-btn').onclick = async () => {
     await api.post('/api/sync/now');
@@ -658,10 +863,12 @@ function renderDash() {
 
 function linhasLog() {
   if (!S.logs.length) return '<div class="faint" style="padding:8px 0">Nada por aqui ainda.</div>';
-  return S.logs
+  const visiveis = S.logFilter === 'all' ? S.logs : S.logs.filter((l) => l.level === S.logFilter);
+  if (!visiveis.length) return '<div class="faint" style="padding:8px 0">Nada com esse filtro.</div>';
+  return visiveis
     .map(
       (l) => `<div class="line ${h(l.level)}">
-        <span class="t">${h((l.ts || '').slice(11, 19))}</span>
+        <span class="t">${h(horaLocal(l.ts))}</span>
         <span class="m">${h(l.message)}</span>
       </div>`
     )
@@ -694,7 +901,10 @@ function renderVideos() {
   });
   $('#reload').onclick = () => carregarVideos(true);
   if (!S.videos.length && !S.loadingVideos) carregarVideos();
-  else observarThumbs();
+  else {
+    observarThumbs();
+    ligarCliqueNosVideos();
+  }
 }
 
 const esqueletos = () =>
@@ -711,8 +921,7 @@ function gradeVideos() {
       .map((v) => {
         const local = [v.city, v.country].filter(Boolean).join(', ');
         const sub = [dateBR(v.taken_at), local, v.size].filter(Boolean).join(' · ');
-        const link = v.video_id ? `https://youtu.be/${v.video_id}` : '';
-        const inner = `
+        return `<div class="video" data-id="${h(v.id)}" role="button" tabindex="0">
           <div class="shot">
             <span class="badge ${h(v.status)}">${h(rotulos[v.status] || v.status)}</span>
             <img data-src="/api/videos/${v.id}/thumb" alt="" loading="lazy" />
@@ -721,14 +930,94 @@ function gradeVideos() {
           <div class="body">
             <div class="fn" title="${h(v.filename)}">${h(v.title || v.filename)}</div>
             <div class="sub" title="${h(v.reason || sub)}">${h(v.reason || sub || '—')}</div>
-          </div>`;
-        return link
-          ? `<a class="video" href="${link}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${inner}</a>`
-          : `<div class="video">${inner}</div>`;
+          </div>
+        </div>`;
       })
       .join('')}
   </div>
   ${S.videosTotal > S.videos.length ? `<div class="center mt faint">mostrando ${S.videos.length} de ${S.videosTotal}</div>` : ''}`;
+}
+
+/* ------------------------------------------------------ detalhe do vídeo */
+async function abrirDetalhe(id) {
+  const fundo = document.createElement('div');
+  fundo.className = 'drawer-bg';
+  fundo.innerHTML = `<aside class="drawer" role="dialog" aria-label="Detalhe do vídeo">
+    <div class="drawer-head">
+      <b>Detalhe do vídeo</b>
+      <button class="btn ghost sm" id="fechar">Fechar</button>
+    </div>
+    <div class="drawer-body" id="corpo">
+      <div class="skel" style="height:150px;margin-bottom:14px"></div>
+      <div class="skel" style="height:80px"></div>
+    </div>
+  </aside>`;
+  document.body.appendChild(fundo);
+  requestAnimationFrame(() => fundo.classList.add('open'));
+
+  const fechar = () => {
+    fundo.classList.remove('open');
+    setTimeout(() => fundo.remove(), 220);
+    document.removeEventListener('keydown', porEsc);
+  };
+  const porEsc = (ev) => ev.key === 'Escape' && fechar();
+  document.addEventListener('keydown', porEsc);
+  fundo.onclick = (ev) => ev.target === fundo && fechar();
+  $('#fechar', fundo).onclick = fechar;
+
+  let d;
+  try {
+    d = await api.get(`/api/videos/${id}/detail`);
+  } catch (e) {
+    $('#corpo', fundo).innerHTML = `<div class="note err"><span class="ic">⚠️</span><span>${h(e.message)}</span></div>`;
+    return;
+  }
+
+  const rotulos = { done: 'enviado', pending: 'na fila', failed: 'falhou', skipped: 'ignorado' };
+  const linhas = [
+    ['Gravado em', dataHoraBR(d.meta.taken_at)],
+    ['Duração', d.meta.duration],
+    ['Tamanho', d.meta.size],
+    ['Resolução', d.meta.resolution],
+    ['Câmera', d.meta.camera],
+    ['Local', d.meta.location],
+    ['Pessoas', (d.meta.people || []).join(', ')],
+    ['Álbuns', (d.meta.albums || []).join(', ')],
+    ['Tags', (d.meta.tags || []).join(', ')],
+  ].filter(([, v]) => v);
+
+  $('#corpo', fundo).innerHTML = `
+    <img class="drawer-shot" src="/api/videos/${h(id)}/thumb" alt="" />
+    <div class="row between mt mb">
+      <span class="badge ${h(d.status)}" style="position:static">${h(rotulos[d.status] || d.status)}</span>
+      ${
+        d.video_id
+          ? `<a class="btn sm" href="https://youtu.be/${h(d.video_id)}" target="_blank" rel="noopener">Abrir no YouTube</a>`
+          : ''
+      }
+    </div>
+    ${
+      d.last_error
+        ? `<div class="note err mb"><span class="ic">⚠️</span><span>${h(d.last_error)}${
+            d.attempts ? ` (${plural(d.attempts, 'tentativa', 'tentativas')})` : ''
+          }</span></div>`
+        : ''
+    }
+    ${
+      d.skip_reason && d.status !== 'done'
+        ? `<div class="note warn mb"><span class="ic">🚫</span><span>Fora dos filtros: ${h(d.skip_reason)}</span></div>`
+        : ''
+    }
+    <div class="section-title">Como vai ser publicado</div>
+    <div class="preview">
+      <div class="t">${h(d.title)}</div>
+      <div class="d">${h(d.description) || '<span class="faint">(sem descrição)</span>'}</div>
+    </div>
+    <div class="section-title">No Immich</div>
+    <table class="kv">
+      ${linhas.map(([k, v]) => `<tr><td>${h(k)}</td><td>${h(v)}</td></tr>`).join('')}
+      <tr><td>Arquivo</td><td class="mono">${h(d.filename)}</td></tr>
+    </table>`;
 }
 
 async function carregarVideos(forcar = false) {
@@ -749,7 +1038,21 @@ async function carregarVideos(forcar = false) {
   if ($('#lista')) {
     $('#lista').innerHTML = gradeVideos();
     observarThumbs();
+    ligarCliqueNosVideos();
   }
+}
+
+function ligarCliqueNosVideos() {
+  $$('.video[data-id]').forEach((card) => {
+    const abrir = () => abrirDetalhe(card.dataset.id);
+    card.onclick = abrir;
+    card.onkeydown = (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        abrir();
+      }
+    };
+  });
 }
 
 function observarThumbs() {
@@ -779,6 +1082,7 @@ function renderSettings() {
   const yt = st.youtube || {};
   const sel = st.selection || {};
   const sch = st.schedule || {};
+  const adv = st.advanced || {};
   const blocos = yt.blocks || {};
 
   renderShell(`
@@ -894,6 +1198,24 @@ function renderSettings() {
             <span class="track"></span><span class="txt">Conteúdo para crianças<small>exigência do YouTube</small></span>
           </label>
           <div class="field mt">
+            <label for="s-cat">Categoria no YouTube</label>
+            <select id="s-cat">
+              ${CATEGORIAS.map(
+                ([id, nome]) =>
+                  `<option value="${id}" ${(yt.category_id || '22') === id ? 'selected' : ''}>${nome}</option>`
+              ).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="s-lang">Idioma dos vídeos</label>
+            <select id="s-lang">
+              ${IDIOMAS.map(
+                ([code, nome]) =>
+                  `<option value="${code}" ${(yt.default_language || 'pt-BR') === code ? 'selected' : ''}>${nome}</option>`
+              ).join('')}
+            </select>
+          </div>
+          <div class="field">
             <label for="s-playlist">Playlist (opcional)</label>
             <input type="text" id="s-playlist" value="${h(yt.playlist_id || '')}" placeholder="PLxxxxxxxx" />
           </div>
@@ -919,6 +1241,40 @@ function renderSettings() {
             <label for="s-max">Máximo por rodada</label>
             <input type="number" id="s-max" min="0" value="${sch.max_per_run || 0}" />
             <div class="hint">0 = sem limite além da cota.</div>
+          </div>
+          <div class="field">
+            <label for="s-att">Tentativas por vídeo</label>
+            <input type="number" id="s-att" min="1" max="10" value="${sch.max_attempts || 3}" />
+            <div class="hint">Depois disso o vídeo é marcado como falha e a fila segue.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Avançado</h2></div>
+          <label class="switch">
+            <input type="checkbox" id="s-auto" ${im.auto_detect !== false ? 'checked' : ''} />
+            <span class="track"></span>
+            <span class="txt">Procurar o Immich sozinho<small>quando o endereço salvo parar de responder</small></span>
+          </label>
+          <div class="field mt">
+            <label for="s-timeout">Tempo limite do Immich (s)</label>
+            <input type="number" id="s-timeout" min="5" max="600" value="${adv.immich_timeout || 60}" />
+          </div>
+          <div class="field">
+            <label for="s-chunk">Bloco de envio (MB)</label>
+            <input type="number" id="s-chunk" min="1" max="128" value="${adv.chunk_size_mb || 16}" />
+            <div class="hint">Blocos menores retomam mais rápido em conexão instável.</div>
+          </div>
+          <div class="field">
+            <label for="s-log">Nível de log</label>
+            <select id="s-log">
+              ${['DEBUG', 'INFO', 'WARNING', 'ERROR']
+                .map(
+                  (n) =>
+                    `<option value="${n}" ${(adv.log_level || 'INFO') === n ? 'selected' : ''}>${n}</option>`
+                )
+                .join('')}
+            </select>
           </div>
         </div>
       </div>
@@ -981,14 +1337,21 @@ function renderSettings() {
   $('#save').onclick = async () => {
     const albuns = $$('#s-albums option:checked').map((o) => o.value);
     const patch = {
-      immich: { url: $('#s-url').value.trim() },
+      immich: { url: $('#s-url').value.trim(), auto_detect: $('#s-auto').checked },
       youtube: {
         privacy: $('#priv button.on').dataset.v,
+        category_id: $('#s-cat').value,
+        default_language: $('#s-lang').value,
         playlist_id: $('#s-playlist').value.trim(),
         tags: $('#s-tags').value.split(',').map((t) => t.trim()).filter(Boolean),
         keep_extension: $('#s-ext').checked,
         made_for_kids: $('#s-kids').checked,
         footer: $('#s-footer').value,
+      },
+      advanced: {
+        immich_timeout: parseInt($('#s-timeout').value, 10) || 60,
+        chunk_size_mb: parseInt($('#s-chunk').value, 10) || 16,
+        log_level: $('#s-log').value,
       },
       selection: {
         only_favorites: $('#s-fav').checked,
@@ -1004,6 +1367,7 @@ function renderSettings() {
         interval_minutes: parseInt($('#s-intv').value, 10) || 360,
         daily_quota: parseInt($('#s-quota').value, 10) || 10000,
         max_per_run: parseInt($('#s-max').value, 10) || 0,
+        max_attempts: parseInt($('#s-att').value, 10) || 3,
       },
     };
     const chave = $('#s-key').value.trim();
@@ -1069,6 +1433,15 @@ function conectarEventos() {
       S.logs = S.logs.slice(0, 120);
       const log = $('#log');
       if (log) log.innerHTML = linhasLog();
+      // Terminou um envio: os números do painel mudaram.
+      if (linha.level === 'success') {
+        refreshStats().then(() => {
+          const geral = $('#geral');
+          if (geral) geral.outerHTML = cardGeral();
+          const cota = $('#cota');
+          if (cota) cota.outerHTML = cardCota();
+        });
+      }
     } catch { /* ignora */ }
   });
 
@@ -1093,10 +1466,30 @@ async function refreshState() {
   return S.state;
 }
 
+async function refreshStats() {
+  try {
+    S.stats = await api.get('/api/stats');
+  } catch { /* sem Immich ainda, o painel mostra o que dá */ }
+  return S.stats;
+}
+
+// Mantém "renova em 3h12min" e "próxima verificação em 5min" andando sozinhos.
+function ligarContagens() {
+  setInterval(() => {
+    $$('[data-countdown]').forEach((el) => {
+      const alvo = el.dataset.countdown;
+      if (!alvo) return;
+      const texto = faltam(alvo);
+      el.textContent = el.classList.contains('sub') ? `renova em ${texto}` : texto;
+    });
+  }, 1000);
+}
+
 async function init() {
   try {
     await refreshState();
     S.logs = await api.get('/api/logs?limit=80');
+    if (S.state.setup.onboarding_done) await refreshStats();
   } catch (e) {
     app.innerHTML = `<div class="wrap narrow"><div class="card note err">
       <span class="ic">⚠️</span><span>Não consegui falar com o serviço: ${h(e.message)}</span></div></div>`;
@@ -1104,13 +1497,21 @@ async function init() {
   }
   render();
   conectarEventos();
-  // Recarrega o estado de vez em quando, caso o SSE caia sem avisar.
+  ligarContagens();
+  // Recarrega estado e números de vez em quando, caso o SSE caia sem avisar.
   setInterval(async () => {
     try {
       const antes = S.state.setup.onboarding_done;
       await refreshState();
-      if (antes !== S.state.setup.onboarding_done) render();
-      else atualizarPill();
+      if (antes !== S.state.setup.onboarding_done) return render();
+      atualizarPill();
+      if (S.state.setup.onboarding_done) {
+        await refreshStats();
+        if (S.view === 'painel') {
+          const geral = $('#geral');
+          if (geral) geral.outerHTML = cardGeral();
+        }
+      }
     } catch { /* offline momentâneo */ }
   }, 30000);
 }
