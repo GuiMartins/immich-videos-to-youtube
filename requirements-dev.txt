@@ -1,1 +1,3 @@
-httpx>=0.27
+# O TestClient do Starlette >= 1.3 exige httpx2; com httpx antigo os testes de
+# API nem chegam a rodar (RuntimeError já na importação).
+httpx2>=2.9

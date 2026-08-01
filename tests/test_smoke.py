@@ -188,6 +188,23 @@ class TestDescricao(Base):
         self.assertEqual(describe.format_duration("0:00:09.000"), "9s")
         self.assertEqual(describe.format_size(42 * 1024 * 1024), "42.0 MB")
 
+    def test_duracao_em_milissegundos(self):
+        """A v3 do Immich manda a duração como número, em milissegundos."""
+        from app import describe
+        from app.immich import parse_duration
+
+        # 72160 ms: conferido com ffprobe no arquivo original (72.160000 s).
+        self.assertAlmostEqual(parse_duration(72160), 72.16)
+        self.assertEqual(describe.format_duration(72160), "1min12s")
+        self.assertEqual(describe.format_duration(334040), "5min34s")
+        self.assertEqual(describe.format_duration(3_900_000), "1h05min00s")
+        # Formato antigo, em texto, continua valendo.
+        self.assertAlmostEqual(parse_duration("0:02:13.500"), 133.5)
+        # Ausente ou ilegível não quebra nem inventa duração.
+        for vazio in (None, 0, "", "sei lá"):
+            self.assertEqual(describe.format_duration(vazio), "")
+            self.assertEqual(parse_duration(vazio), 0.0)
+
 
 # -------------------------------------------------------------------- detecção
 class TestDeteccao(Base):
