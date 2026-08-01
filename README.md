@@ -80,8 +80,14 @@ Você só cola a chave de API (Immich → Configurações da conta → Chaves de
 
 <img src="docs/img/assistente-youtube.jpg" width="620" alt="Assistente com o passo a passo do Google Cloud">
 
-O Google exige que cada pessoa use a própria credencial. O assistente mostra os cinco passos com
-links diretos, e a autorização é por código — nada de navegador no servidor.
+O Google exige que cada pessoa use a própria credencial. O assistente mostra os passos com links
+diretos, e a autorização é por código — nada de navegador no servidor.
+
+> **Publique o projeto no Google.** Na tela de permissão OAuth, em *Público-alvo*, clique em
+> **Publicar app**. Projetos que ficam em modo de teste bloqueiam quem não está na lista de
+> testadores (*403 access_denied*) e, pior, **derrubam a autorização a cada 7 dias** — o app pararia
+> toda semana pedindo para você autorizar de novo. Publicado, o Google mostra um aviso de "app não
+> verificado" na hora de autorizar: **Avançado → Acessar**.
 
 ### 3. Você escolhe o que vai na descrição
 
@@ -190,8 +196,17 @@ navegador (porta 2283).
 São 3 tentativas antes de marcar como falha. O motivo aparece no detalhe do vídeo, e o botão
 *Tentar as falhas de novo* devolve todas para a fila.
 
+**"Acesso bloqueado: o app não concluiu o processo de verificação" (403 access_denied).**
+Seu projeto está em modo de teste e a conta não está na lista de testadores. Vá em *Tela de permissão
+OAuth → Público-alvo* e clique em **Publicar app** — é melhor do que adicionar testador, porque em
+modo de teste a autorização vence em 7 dias. Depois gere um código novo na interface.
+
+**Funcionou, mas uma semana depois parou e pede autorização de novo.**
+Mesma causa: o projeto continua em modo de teste. Publique-o e reautorize uma última vez.
+
 **Os vídeos ficam privados mesmo escolhendo público.**
-É o bloqueio de projeto não verificado descrito acima. Só sai disso com a auditoria do Google.
+É o bloqueio de projeto não verificado descrito acima. Só sai disso com a auditoria do Google, e é
+independente de publicar o projeto.
 
 **Dá para acelerar?**
 Peça aumento de cota no Google Cloud (*YouTube Data API → Quotas*). Aprovado, ajuste a cota diária

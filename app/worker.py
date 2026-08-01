@@ -27,6 +27,7 @@ PHASE_BLOCKED = "blocked"
 
 BLOCK_IMMICH = "immich_missing"
 BLOCK_YOUTUBE = "youtube_missing"
+BLOCK_YOUTUBE_EXPIRED = "youtube_expired"
 BLOCK_QUOTA = "quota_exhausted"
 
 
@@ -302,8 +303,15 @@ class Worker:
                 creds, int(self.settings.get("advanced", "chunk_size_mb", 16))
             )
         except yt.AuthError as exc:
-            self.emit("error", f"Autorização do YouTube inválida: {exc}")
-            self._set_progress(phase=PHASE_BLOCKED, blocked=BLOCK_YOUTUBE)
+            # O arquivo existe, então já houve autorização: ela caducou ou foi revogada.
+            # Projetos que ficam em "Testes" no Google derrubam o token a cada 7 dias.
+            self.emit(
+                "error",
+                f"A autorização do YouTube não vale mais ({exc}). Refaça em Ajustes — e, se o "
+                "projeto no Google ainda estiver em modo de teste, publique-o para não vencer "
+                "de novo em 7 dias.",
+            )
+            self._set_progress(phase=PHASE_BLOCKED, blocked=BLOCK_YOUTUBE_EXPIRED)
             return
 
         enviados = 0
@@ -331,6 +339,12 @@ class Worker:
                 self.emit("warn", "O YouTube recusou por cota. Paro por hoje.")
                 self.store.quota_add(quota_limit)
                 self._set_progress(phase=PHASE_BLOCKED, blocked=BLOCK_QUOTA)
+                return
+            except yt.AuthError as exc:
+                # Autorização caiu no meio do caminho: o vídeo não tem culpa,
+                # então não gasta tentativa dele.
+                self.emit("error", f"{exc} Refaça a autorização em Ajustes.")
+                self._set_progress(phase=PHASE_BLOCKED, blocked=BLOCK_YOUTUBE_EXPIRED)
                 return
             except Exception as exc:  # noqa: BLE001 - um vídeo ruim não derruba a fila
                 log.exception("Falha ao enviar %s", asset.get("originalFileName"))
