@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Callable, Dict, Iterator, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional, Union
 
 import requests
 
@@ -16,10 +16,17 @@ class ImmichError(RuntimeError):
     pass
 
 
-def parse_duration(value: Optional[str]) -> float:
-    """Converte a duração do Immich ("0:01:23.456") em segundos."""
-    if not value:
+def parse_duration(value: Union[str, int, float, None]) -> float:
+    """Converte a duração do Immich em segundos.
+
+    O campo vem em dois formatos, dependendo da versão do servidor: texto
+    "0:01:23.456" nas antigas e milissegundos como número na v3 (72160 vira
+    72,16 s — conferido com ffprobe contra o arquivo original).
+    """
+    if not value or isinstance(value, bool):
         return 0.0
+    if isinstance(value, (int, float)):
+        return value / 1000.0
     parts = value.split(":")
     try:
         parts = [float(p) for p in parts]

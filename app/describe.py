@@ -7,7 +7,9 @@ ligados ou desligados na interface.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
+
+from .immich import parse_duration
 
 MESES = [
     "janeiro", "fevereiro", "março", "abril", "maio", "junho",
@@ -70,18 +72,13 @@ def format_datetime(dt: datetime) -> str:
     return f"{dt.day} de {MESES[dt.month - 1]} de {dt.year}, às {dt:%H:%M}"
 
 
-def format_duration(raw: Optional[str]) -> str:
+def format_duration(raw: Union[str, int, float, None]) -> str:
     if not raw:
         return ""
-    parts = raw.split(":")
-    try:
-        values = [float(p) for p in parts]
-    except ValueError:
+    seconds = parse_duration(raw)
+    if not seconds:
         return ""
-    total = 0.0
-    for value in values:
-        total = total * 60 + value
-    total = int(total)
+    total = int(seconds)
     horas, resto = divmod(total, 3600)
     minutos, segundos = divmod(resto, 60)
     if horas:
