@@ -441,6 +441,24 @@ class TestAPI(Base):
         self.assertEqual(cota["uploads_per_day"], 6)
         self.assertTrue(cota["resets_at"] > datetime.now(timezone.utc).isoformat())
 
+    def test_autorizacao_vencida_e_diferente_de_nunca_autorizado(self):
+        """Token caduco (o Google derruba em 7 dias fora de produção) tem aviso próprio."""
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        ctx = self.client.app.state.ctx
+        ctx.settings.update({"youtube": {"client_id": "abc", "client_secret": "xyz"}})
+        with open(os.path.join(self.tmp, "credentials.json"), "w", encoding="utf-8") as fh:
+            json.dump({"token": "velho", "refresh_token": None}, fh)
+
+        ctx.worker.run_cycle()
+        self.assertEqual(ctx.worker.status()["blocked"], "youtube_expired")
+        self.assertTrue(
+            any("autorização do youtube" in e["message"].lower() for e in ctx.store.events(5))
+        )
+        # A culpa não é do vídeo: nenhuma tentativa pode ser gasta com ele.
+        self.assertEqual(ctx.store.counts().get("failed", 0), 0)
+
     def test_interface_e_servida(self):
         pagina = self.client.get("/")
         self.assertEqual(pagina.status_code, 200)

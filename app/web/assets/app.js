@@ -120,6 +120,7 @@ const S = {
   logs: [],
   logFilter: 'all',
   loadingVideos: false,
+  reauth: false,
   wizard: { step: 1, detecting: false, found: null, device: null, polling: null, preview: null },
 };
 
@@ -135,7 +136,16 @@ const PHASES = {
 const BLOCKS = {
   immich_missing: 'Immich não encontrado',
   youtube_missing: 'YouTube não autorizado',
+  youtube_expired: 'Autorização do YouTube venceu',
   quota_exhausted: 'Cota do YouTube esgotada por hoje',
+};
+
+const BLOCK_DICAS = {
+  immich_missing: 'nada será enviado até resolver',
+  youtube_missing: 'nada será enviado até resolver',
+  youtube_expired:
+    'refaça a autorização — e publique o projeto no Google, senão vence de novo em 7 dias',
+  quota_exhausted: 'volto automaticamente amanhã',
 };
 
 const BLOCK_LABELS = {
@@ -371,10 +381,19 @@ function stepYouTube() {
       <ol class="howto">
         <li>Abra o <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud Console</a> e crie um projeto.</li>
         <li>Em <b>APIs e Serviços → Biblioteca</b>, ative a <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">YouTube Data API v3</a>.</li>
-        <li>Em <b>Tela de permissão OAuth</b>, escolha <b>Externo</b>, preencha o básico e adicione seu e-mail em <b>Usuários de teste</b>.</li>
+        <li>Em <b>Tela de permissão OAuth</b>, escolha <b>Externo</b> e preencha o básico.</li>
+        <li>Ainda ali, em <b>Público-alvo</b>, clique em <b>Publicar app</b>.
+          <span class="faint">Deixar em “Testes” faz a autorização vencer a cada 7 dias.</span></li>
         <li>Em <b>Credenciais → Criar credenciais → ID do cliente OAuth</b>, escolha o tipo <b>TVs e dispositivos com entrada limitada</b>.</li>
         <li>Copie o <b>Client ID</b> e o <b>Client Secret</b> e cole aqui embaixo.</li>
       </ol>
+      <div class="note mb"><span class="ic">🔒</span><span>
+        Ao autorizar, o Google vai avisar que o app não é verificado — é o seu próprio app, com a sua
+        credencial. Clique em <b>Avançado</b> e depois em <b>Acessar</b>.
+        Se aparecer <b>“Acesso bloqueado … 403 access_denied”</b>, é porque o projeto continua em modo
+        de teste: volte em <b>Público-alvo</b> e publique, ou adicione seu e-mail em
+        <b>Usuários de teste</b>.
+      </span></div>
       <div class="field">
         <label for="cid">Client ID</label>
         <input type="text" id="cid" placeholder="123456.apps.googleusercontent.com" value="${h(yt.client_id || '')}" />
@@ -384,12 +403,21 @@ function stepYouTube() {
         <input type="password" id="csec" placeholder="GOCSPX-…" autocomplete="off" />
       </div>
       <button class="btn primary block" id="gen">Gerar código de autorização</button>
+      ${S.reauth ? '<button class="btn ghost block mt" id="voltar">Voltar aos ajustes</button>' : ''}
       <div class="note warn mt"><span class="ic">⚠️</span><span>
         O Google libera <b>10.000 unidades por dia</b> e cada envio custa 1.600 — dá cerca de
         <b>6 vídeos por dia</b>. Enquanto seu projeto não passar pela verificação do Google,
         todo vídeo enviado fica <b>privado</b>. Isso vale para qualquer app, não é limitação daqui.
       </span></div>
     </div>`;
+
+  if ($('#voltar')) {
+    $('#voltar').onclick = () => {
+      S.reauth = false;
+      S.view = 'ajustes';
+      render();
+    };
+  }
 
   $('#gen').onclick = async () => {
     const client_id = $('#cid').value.trim();
@@ -423,6 +451,12 @@ function startPolling() {
         w.device = null;
         toast(r.channel ? `Canal autorizado: ${r.channel}` : 'Canal autorizado!', 'ok');
         await refreshState();
+        if (S.reauth) {
+          // Veio dos Ajustes só para renovar a autorização: volta para lá.
+          S.reauth = false;
+          S.view = 'ajustes';
+          return render();
+        }
         w.step = 3;
         renderWizard();
       }
@@ -587,6 +621,11 @@ function renderShell(conteudo) {
 
 function render() {
   if (!S.state) return;
+  // Reautorização depois do setup: reaproveita o passo do YouTube do assistente.
+  if (S.reauth) {
+    S.wizard.step = 2;
+    return renderWizard();
+  }
   if (!S.state.setup.onboarding_done) return renderWizard();
   if (S.view === 'videos') return renderVideos();
   if (S.view === 'ajustes') return renderSettings();
@@ -693,12 +732,14 @@ function cardAgora() {
         ? '<button class="btn primary sm" data-go="ajustes">Configurar o Immich</button>'
         : st.blocked === 'youtube_missing'
         ? '<button class="btn primary sm" data-go="ajustes">Autorizar o YouTube</button>'
+        : st.blocked === 'youtube_expired'
+        ? '<button class="btn primary sm" data-go="ajustes">Autorizar de novo</button>'
         : '';
     return `<div class="card" id="now">
       <div class="found miss">
         <div class="ic">⏸️</div>
         <div class="txt"><b>${h(motivo)}</b>
-          <span>${st.blocked === 'quota_exhausted' ? 'volto automaticamente amanhã' : 'nada será enviado até resolver'}</span>
+          <span>${h(BLOCK_DICAS[st.blocked] || '')}</span>
         </div>
         ${acao}
       </div>
@@ -1223,7 +1264,11 @@ function renderSettings() {
             <label for="s-tags">Tags fixas</label>
             <input type="text" id="s-tags" value="${h((yt.tags || []).join(', '))}" placeholder="familia, viagem" />
           </div>
-          <button class="btn danger block mt" id="s-logout">Desconectar o canal</button>
+          ${
+            S.state.setup.youtube_authorized
+              ? '<button class="btn danger block mt" id="s-logout">Desconectar o canal</button>'
+              : '<button class="btn primary block mt" id="s-auth">Autorizar o canal</button>'
+          }
         </div>
 
         <div class="card">
@@ -1327,12 +1372,22 @@ function renderSettings() {
     }
   };
 
-  $('#s-logout').onclick = async () => {
-    await api.del('/api/youtube/account');
-    toast('Canal desconectado.', 'ok');
-    await refreshState();
-    render();
-  };
+  if ($('#s-logout')) {
+    $('#s-logout').onclick = async () => {
+      await api.del('/api/youtube/account');
+      toast('Canal desconectado.', 'ok');
+      await refreshState();
+      render();
+    };
+  }
+
+  if ($('#s-auth')) {
+    $('#s-auth').onclick = () => {
+      S.reauth = true;
+      S.wizard.device = null;
+      render();
+    };
+  }
 
   $('#save').onclick = async () => {
     const albuns = $$('#s-albums option:checked').map((o) => o.value);

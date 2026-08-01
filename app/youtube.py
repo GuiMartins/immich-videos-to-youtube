@@ -12,6 +12,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 import requests
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -80,10 +81,18 @@ def load_credentials(path: str, client_id: str, client_secret: str) -> Credentia
         client_secret=data.get("client_secret") or client_secret,
         scopes=data.get("scopes", SCOPES),
     )
+    # Sem refresh_token o app só funcionaria por uma hora — trate como não autorizado.
+    if not creds.refresh_token:
+        raise AuthError(
+            "A credencial salva não tem refresh_token. Autorize o canal de novo."
+        )
     if not creds.valid:
-        if not creds.refresh_token:
-            raise AuthError("Credencial sem refresh_token. Rode `auth` novamente.")
-        creds.refresh(GoogleRequest())
+        try:
+            creds.refresh(GoogleRequest())
+        except RefreshError as exc:
+            raise AuthError(
+                f"O Google recusou renovar a autorização ({exc}). Autorize o canal de novo."
+            ) from exc
         _save_credentials(creds, path)
     return creds
 
@@ -296,6 +305,10 @@ class YouTubeUploader:
                     self._backoff(attempt, max_retries, exc)
                     continue
                 raise UploadError(f"Erro HTTP {exc.resp.status}: {exc}") from exc
+            except RefreshError as exc:
+                raise AuthError(
+                    f"A autorização do YouTube perdeu a validade no meio do envio ({exc})."
+                ) from exc
             except RETRIABLE_EXCEPTIONS as exc:
                 attempt += 1
                 self._backoff(attempt, max_retries, exc)
