@@ -63,6 +63,6 @@ x-casaos:
       arquivo; a descrição leva tudo que o Immich sabe do vídeo: álbuns, pessoas
       reconhecidas, local, data, câmera e tags.
   tips:
-    custom:
+    before_install:
       en_us: Immich must be running on this machine, otherwise the app stays idle.
       pt_br: O Immich precisa estar rodando nesta máquina; sem ele o app fica parado.
