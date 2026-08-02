@@ -250,8 +250,13 @@ Issues e PRs são bem-vindos. Se for mexer em código, rode os testes antes e co
 testou de verdade — principalmente se tiver uma instância real do Immich, que é o que falta na
 suíte automatizada.
 
-Coisas que fariam diferença: suporte a mais idiomas na interface, envio para outros destinos além do
-YouTube e imagens publicadas no GHCR para dispensar o build local.
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+PYTHONPATH=. python tests/test_smoke.py
+```
+
+Coisas que fariam diferença: suporte a mais idiomas na interface e envio para outros destinos além
+do YouTube.
 
 ## Licença
 
