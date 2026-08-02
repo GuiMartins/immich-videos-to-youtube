@@ -230,8 +230,11 @@ class Worker:
             duracao = parse_duration(asset.get("duration"))
             if duracao and duracao < minimo:
                 return f"duração de {duracao:.0f}s abaixo do mínimo"
-        limite = float(sel.get("max_file_size_gb", 100) or 100)
         tamanho = exif.get("fileSizeInByte") or 0
+        piso = float(sel.get("min_file_size_mb", 0) or 0)
+        if piso and tamanho and tamanho < piso * 1024**2:
+            return f"arquivo de {tamanho / 1024**2:.1f} MB abaixo do mínimo"
+        limite = float(sel.get("max_file_size_gb", 100) or 100)
         if tamanho and tamanho > limite * 1024**3:
             return f"arquivo de {tamanho / 1024**3:.1f} GB acima do limite"
         if sel.get("only_favorites") and not asset.get("isFavorite"):
