@@ -1195,6 +1195,11 @@ function renderSettings() {
               <input type="number" id="s-mindur" min="0" value="${sel.min_duration_seconds || 0}" />
             </div>
             <div class="field grow">
+              <label for="s-minmb">Tamanho mínimo (MB)</label>
+              <input type="number" id="s-minmb" min="0" step="1" value="${sel.min_file_size_mb || 0}" />
+              <div class="hint">0 = sem mínimo. Útil para pular clipes curtos e gastar a cota diária com os vídeos que importam.</div>
+            </div>
+            <div class="field grow">
               <label for="s-maxgb">Tamanho máximo (GB)</label>
               <input type="number" id="s-maxgb" min="1" step="0.5" value="${sel.max_file_size_gb || 100}" />
             </div>
@@ -1414,6 +1419,7 @@ function renderSettings() {
         oldest_first: $('#s-old').checked,
         album_ids: albuns,
         min_duration_seconds: parseInt($('#s-mindur').value, 10) || 0,
+        min_file_size_mb: parseFloat($('#s-minmb').value) || 0,
         max_file_size_gb: parseFloat($('#s-maxgb').value) || 100,
         taken_after: $('#s-after').value,
         taken_before: $('#s-before').value,

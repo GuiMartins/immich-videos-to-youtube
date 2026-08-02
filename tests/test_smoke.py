@@ -362,6 +362,28 @@ class TestAPI(Base):
         self.assertEqual(curto["status"], "ignored")
         self.assertIn("duração", curto["reason"])
 
+    def test_filtro_de_tamanho_minimo_marca_como_ignorado(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        # clipe-curto.mp4 tem 900 KB; PXL_20240115_natal.mp4 tem 42 MB.
+        self.client.put("/api/settings", json={"selection": {"min_file_size_mb": 5}})
+        videos = self.client.get("/api/videos?refresh=true").json()["items"]
+        por_nome = {v["filename"]: v for v in videos}
+        curto = por_nome["clipe-curto.mp4"]
+        self.assertEqual(curto["status"], "ignored")
+        self.assertIn("MB abaixo do mínimo", curto["reason"])
+        self.assertNotEqual(por_nome["PXL_20240115_natal.mp4"]["status"], "ignored")
+
+    def test_sem_tamanho_minimo_nada_e_ignorado_por_tamanho(self):
+        self.client.post(
+            "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}
+        )
+        self.client.put("/api/settings", json={"selection": {"min_file_size_mb": 0}})
+        videos = self.client.get("/api/videos?refresh=true").json()["items"]
+        for v in videos:
+            self.assertNotIn("abaixo do mínimo", v.get("reason") or "")
+
     def test_albuns_e_pausa(self):
         self.client.post(
             "/api/immich/connect", json={"url": self.url, "api_key": "chave-de-teste"}

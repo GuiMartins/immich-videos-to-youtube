@@ -75,6 +75,7 @@ def defaults() -> Dict[str, Any]:
             "taken_after": _env("TAKEN_AFTER"),
             "taken_before": _env("TAKEN_BEFORE"),
             "min_duration_seconds": _env_int("MIN_DURATION_SECONDS", 0),
+            "min_file_size_mb": _env_float("MIN_FILE_SIZE_MB", 0.0),
             "max_file_size_gb": _env_float("MAX_FILE_SIZE_GB", 100.0),
             "oldest_first": _env_bool("OLDEST_FIRST", True),
         },
