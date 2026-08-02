@@ -1,8 +1,10 @@
 services:
   immich2youtube:
-    build: .
-    # Se preferir não compilar no ZimaOS, publique a imagem e troque por:
-    # image: ghcr.io/guimartins/immich-videos-to-youtube:latest
+    # Imagem publicada pelo workflow, multi-arch (amd64 e arm64). O motor do
+    # CasaOS/ZimaOS não compila — só sobe imagem pronta — então nada de `build:`
+    # aqui. Para rodar a partir do código local:
+    #   docker build -t ghcr.io/guimartins/immich-videos-to-youtube:latest .
+    image: ghcr.io/guimartins/immich-videos-to-youtube:latest
     container_name: immich2youtube
     restart: unless-stopped
     ports:
